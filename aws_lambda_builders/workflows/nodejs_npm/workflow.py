@@ -60,7 +60,7 @@ class NodejsNpmWorkflow(BaseWorkflow):
 
     CAPABILITY = Capability(language="nodejs", dependency_manager="npm", application_framework=None)
 
-    EXCLUDED_FILES = (".aws-sam", ".git")
+    EXCLUDED_FILES = (".aws-sam", ".git", ".vs")
 
     CONFIG_PROPERTY = "aws_sam"
 
