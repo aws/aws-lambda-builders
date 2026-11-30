@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from aws_lambda_builders.workflows.nodejs_npm.actions import (
+    NodejsNpmInstallAction,
     NodejsNpmUpdateAction,
 )
 
@@ -45,7 +46,8 @@ def make_action(project, manifest, omit_dev=True):
         ("devDependencies", "local-dependency", False, True),
     ],
 )
-def test_refresh_dependency_types(tmp_path, section, name, omit_dev, removed):
+@pytest.mark.parametrize("spec", ["file:../local", "../local"])
+def test_refresh_dependency_types(tmp_path, section, name, omit_dev, removed, spec):
     project = tmp_path / "project"
     project.mkdir()
 
@@ -55,7 +57,7 @@ def test_refresh_dependency_types(tmp_path, section, name, omit_dev, removed):
 
     action, npm = make_action(
         project,
-        {section: {name: "file:../local"}},
+        {section: {name: spec}},
         omit_dev=omit_dev,
     )
 
@@ -200,7 +202,8 @@ def test_invalid_or_missing_manifest(tmp_path, manifest):
 
 
 @pytest.mark.parametrize("section", ["dependencies", "devDependencies"])
-def test_preserves_other_dependency_source(tmp_path, section):
+@pytest.mark.parametrize("prefix", ["file:", "./"])
+def test_preserves_other_dependency_source(tmp_path, section, prefix):
     project = tmp_path / "project"
     installed = make_package(project / "node_modules" / "local-dependency")
     nested_source = make_package(installed / "nested-source")
@@ -212,9 +215,116 @@ def test_preserves_other_dependency_source(tmp_path, section):
         }
     }
 
-    manifest.setdefault(section, {})["other"] = "file:node_modules/local-dependency/nested-source"
+    manifest.setdefault(section, {})["other"] = prefix + "node_modules/local-dependency/nested-source"
 
     action, npm = make_action(project, manifest)
+
+    action.execute()
+
+    assert installed.exists()
+    assert nested_source.exists()
+    npm.run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "path_type",
+    ["relative", "absolute", "home", "file-home"],
+)
+def test_refresh_additional_local_paths(tmp_path, monkeypatch, path_type):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    if path_type == "relative":
+        local = make_package(project / "local")
+        spec = "./local"
+    else:
+        local = make_package(tmp_path / "local")
+        if path_type == "absolute":
+            spec = str(local)
+        elif path_type == "home":
+            spec = "~/local"
+        else:
+            spec = "file:~/local"
+
+    installed = make_package(project / "node_modules" / "local-dependency")
+
+    action, npm = make_action(
+        project,
+        {"dependencies": {"local-dependency": spec}},
+    )
+
+    action.execute()
+
+    assert not installed.exists()
+    assert (local / "index.js").exists()
+    npm.run.assert_called_once()
+
+
+@pytest.mark.parametrize("spec", ["file:../local\x00", "../local\x00"])
+def test_rejects_null_characters(tmp_path, spec):
+    project = tmp_path / "project"
+    installed = make_package(project / "node_modules" / "local-dependency")
+    make_package(tmp_path / "local")
+
+    action, npm = make_action(
+        project,
+        {"dependencies": {"local-dependency": spec}},
+    )
+
+    action.execute()
+
+    assert installed.exists()
+    npm.run.assert_called_once()
+
+
+@pytest.mark.parametrize("install_links", [True, False])
+def test_install_refreshes_only_when_install_links_enabled(tmp_path, install_links):
+    project = tmp_path / "project"
+    local = make_package(tmp_path / "local")
+    installed = make_package(project / "node_modules" / "local-dependency")
+
+    (project / "package.json").write_text(
+        json.dumps({"dependencies": {"local-dependency": "../local"}}),
+        encoding="utf-8",
+    )
+
+    npm = Mock()
+    action = NodejsNpmInstallAction(
+        str(project),
+        subprocess_npm=npm,
+        install_links=install_links,
+    )
+
+    def verify_before_install(*args, **kwargs):
+        assert installed.exists() != install_links
+        assert local.exists()
+
+    npm.run.side_effect = verify_before_install
+    action.execute()
+    npm.run.assert_called_once()
+
+
+def test_preserves_sources_from_overridden_declarations(tmp_path):
+    project = tmp_path / "project"
+    installed = make_package(project / "node_modules" / "local-dependency")
+    nested_source = make_package(installed / "nested-source")
+    make_package(tmp_path / "local")
+
+    action, npm = make_action(
+        project,
+        {
+            "dependencies": {
+                "local-dependency": "../local",
+                "other": "1.0.0",
+            },
+            "devDependencies": {
+                "other": "./node_modules/local-dependency/nested-source",
+            },
+        },
+    )
 
     action.execute()
 
