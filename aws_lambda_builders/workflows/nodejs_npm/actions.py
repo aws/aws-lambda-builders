@@ -2,9 +2,11 @@
 Action to resolve NodeJS dependencies using NPM
 """
 
+import json
 import logging
 import os
 import re
+import shutil
 from typing import Optional
 
 from aws_lambda_builders import utils
@@ -167,6 +169,98 @@ class NodejsNpmUpdateAction(NodejsNpmInstallOrUpdateBaseAction):
     NAME = "NpmUpdate"
     DESCRIPTION = "Updating dependencies from NPM"
 
+    def _read_local_dependencies(self, include_dev=False):
+        """Read dependency declarations from the npm manifest."""
+        manifest_path = os.path.join(self.install_dir, "package.json")
+
+        try:
+            with open(manifest_path, encoding="utf-8-sig") as manifest_file:
+                manifest = json.load(manifest_file)
+        except (FileNotFoundError, json.JSONDecodeError):
+            # Let npm handle missing or invalid manifests.
+            return {}
+
+        if not isinstance(manifest, dict):
+            return {}
+
+        dependencies = {}
+
+        sections = ["dependencies", "optionalDependencies"]
+        if include_dev or not self.omit_dev:
+            sections.insert(0, "devDependencies")
+
+        for section in sections:
+            entries = manifest.get(section, {})
+            if isinstance(entries, dict):
+                dependencies.update(entries)
+
+        return dependencies
+
+    @staticmethod
+    def _paths_overlap(first, second):
+        # Compare conservatively on case-insensitive filesystems.
+        first = os.path.normcase(first).casefold()
+        second = os.path.normcase(second).casefold()
+
+        try:
+            common = os.path.commonpath([first, second])
+        except ValueError:
+            return False
+
+        return common in (first, second)
+
+    def _refresh_local_dependencies(self):
+        """Refresh installed copies of local directory dependencies."""
+        dependencies = self._read_local_dependencies()
+
+        install_dir = os.path.realpath(self.install_dir)
+        modules_dir = os.path.join(install_dir, "node_modules")
+
+        protected_sources = [
+            os.path.realpath(os.path.join(install_dir, spec[5:]))
+            for spec in self._read_local_dependencies(include_dev=True).values()
+            if isinstance(spec, str) and spec.startswith("file:") and "\x00" not in spec
+        ]
+
+        if os.path.normcase(os.path.realpath(modules_dir)) != os.path.normcase(modules_dir):
+            return
+
+        for name, spec in dependencies.items():
+            if not isinstance(spec, str) or not spec.startswith("file:"):
+                continue
+
+            if not re.fullmatch(
+                r"(?:@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9_~-][A-Za-z0-9._~-]*",
+                name,
+            ):
+                continue
+
+            local_source = os.path.realpath(os.path.join(install_dir, spec[5:]))
+
+            if not os.path.isdir(local_source):
+                continue
+
+            if not os.path.isfile(os.path.join(local_source, "package.json")):
+                continue
+
+            installed = os.path.join(modules_dir, *name.split("/"))
+
+            if not os.path.isdir(installed) or os.path.islink(installed):
+                continue
+
+            if os.path.normcase(os.path.realpath(installed)) != os.path.normcase(installed):
+                continue
+
+            if any(self._paths_overlap(installed, path) for path in protected_sources):
+                continue
+
+            LOG.debug("Refreshing local npm dependency: %s", name)
+
+            try:
+                shutil.rmtree(installed)
+            except OSError as ex:
+                raise ActionFailedError(str(ex)) from ex
+
     def execute(self):
         """
         Runs the action.
@@ -175,6 +269,8 @@ class NodejsNpmUpdateAction(NodejsNpmInstallOrUpdateBaseAction):
         """
         try:
             LOG.debug("NODEJS updating dependencies in: %s", self.install_dir)
+
+            self._refresh_local_dependencies()
 
             command = ["update", "--no-audit", "--no-save"]
             if self.omit_dev:
