@@ -106,18 +106,19 @@ class NodejsNpmInstallOrUpdateBaseAction(BaseAction):
         self.subprocess_npm = subprocess_npm
         self.omit_dev = omit_dev
 
-    def _read_local_dependencies(self):
-        """Read the manifest once for active and protected dependencies."""
-        manifest_path = os.path.join(self.install_dir, "package.json")
-
+    @staticmethod
+    def _read_manifest(directory):
         try:
-            with open(manifest_path, encoding="utf-8-sig") as manifest_file:
+            with open(os.path.join(directory, "package.json"), encoding="utf-8-sig") as manifest_file:
                 manifest = json.load(manifest_file)
-        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        except (OSError, ValueError):
             # Let npm handle missing or invalid manifests.
-            return {}, []
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
-        if not isinstance(manifest, dict):
+    def _read_local_dependencies(self, manifest):
+        """Derive active and protected dependencies from one parsed manifest."""
+        if manifest is None:
             return {}, []
 
         dependencies = {}
@@ -180,54 +181,213 @@ class NodejsNpmInstallOrUpdateBaseAction(BaseAction):
 
         return common in (first, second)
 
+    @staticmethod
+    def _valid_dependency_name(name):
+        return (
+            isinstance(name, str)
+            and re.fullmatch(r"(?:@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9_~-][A-Za-z0-9._~-]*", name) is not None
+        )
+
+    def _remove_local_copy(self, installed, local_source, protected_sources):
+        if local_source is None or not os.path.isdir(local_source):
+            return
+        if not os.path.isfile(os.path.join(local_source, "package.json")):
+            return
+        if not os.path.isdir(installed) or os.path.islink(installed):
+            return
+        if os.path.normcase(os.path.realpath(installed)) != os.path.normcase(installed):
+            return
+        if any(self._paths_overlap(installed, path) for path in protected_sources):
+            return
+
+        LOG.debug("Refreshing local npm dependency: %s", installed)
+        try:
+            shutil.rmtree(installed)
+        except OSError as ex:
+            raise ActionFailedError(str(ex)) from ex
+
+    def _workspace_root(self, install_dir, manifest):
+        """Find the nearest ancestor that declares npm workspaces."""
+        root, root_manifest = install_dir, manifest
+        while not (root_manifest and root_manifest.get("workspaces")):
+            parent = os.path.dirname(root)
+            if parent == root:
+                return None, None
+            root = parent
+            root_manifest = self._read_manifest(root)
+        return root, root_manifest
+
+    def _workspace_metadata(self, root, modules):
+        """Read the installed tree and ask npm for current workspace names."""
+        hidden_lockfile = os.path.join(modules, ".package-lock.json")
+        if os.path.normcase(os.path.realpath(modules)) != os.path.normcase(modules):
+            return None
+        try:
+            if os.path.getmtime(hidden_lockfile) < os.path.getmtime(modules):
+                return None
+            with open(hidden_lockfile, encoding="utf-8-sig") as lockfile:
+                lock = json.load(lockfile)
+            if not isinstance(lock, dict) or lock.get("lockfileVersion") not in (2, 3):
+                return None
+            packages = lock.get("packages")
+            if not isinstance(packages, dict):
+                return None
+            # Let npm expand workspace patterns rather than duplicating its globbing rules.
+            names = json.loads(self.subprocess_npm.run(["pkg", "get", "name", "--workspaces", "--json"], cwd=root))
+        except (OSError, ValueError, NpmExecutionError):
+            return None
+        return (packages, names) if isinstance(names, dict) and names else None
+
+    def _workspace_member_path(self, root, modules, relative):
+        """Accept only a real member directory inside the workspace root."""
+        if not isinstance(relative, str) or not relative or "\x00" in relative or os.path.isabs(relative):
+            return None
+        member = os.path.abspath(os.path.join(root, relative))
+        try:
+            if os.path.commonpath([root, member]) != root or member == root:
+                return None
+        except ValueError:
+            return None
+        if self._paths_overlap(member, modules):
+            return None
+        if os.path.normcase(os.path.realpath(member)) != os.path.normcase(member):
+            return None
+        return member
+
+    def _workspace_member(self, root, name, packages):
+        """Match npm's workspace name to its installed link and source path."""
+        if not self._valid_dependency_name(name):
+            return None
+        entry = packages.get("node_modules/" + name)
+        if not isinstance(entry, dict) or entry.get("link") is not True:
+            return None
+        modules = os.path.join(root, "node_modules")
+        member = self._workspace_member_path(root, modules, entry.get("resolved"))
+        if member is None:
+            return None
+        link = os.path.join(modules, *name.split("/"))
+        if os.path.normcase(os.path.realpath(link)) != os.path.normcase(member):
+            return None
+        return member
+
+    def _workspace_manifests(self, root, manifests, packages, names, current):
+        """Collect every member manifest, failing closed on uncertain membership."""
+        for name in names:
+            member = self._workspace_member(root, name, packages)
+            if member is None:
+                return None
+            member_manifest = current[1] if member == current[0] else self._read_manifest(member)
+            if not member_manifest or member_manifest.get("name") != name:
+                return None
+            manifests[member] = member_manifest
+        return manifests
+
+    def _recorded_local_source(self, root, entry):
+        if isinstance(entry, dict):
+            resolved = entry.get("resolved")
+            if isinstance(resolved, str) and resolved.startswith("file:"):
+                return self._local_dependency_source(root, resolved)
+        return None
+
+    def _workspace_dependency_views(self, root, manifests, packages):
+        """Protect all declarations, even omitted ones, and recorded local sources."""
+        active, protected = {}, []
+        for directory, member_manifest in manifests.items():
+            dependencies, specs = self._read_local_dependencies(member_manifest)
+            active[directory] = dependencies
+            protected.extend(
+                path for spec in specs if (path := self._local_dependency_source(directory, spec)) is not None
+            )
+        for entry in packages.values():
+            path = self._recorded_local_source(root, entry)
+            if path is not None:
+                protected.append(path)
+        return active, protected
+
+    def _workspace_installed_copy(self, root, directory, name, source, packages):
+        """Find the nearest installed copy only if its recorded source matches."""
+        location = directory
+        while True:
+            installed = os.path.join(location, "node_modules", *name.split("/"))
+            if os.path.lexists(installed):
+                key = os.path.relpath(installed, root).replace(os.sep, "/")
+                entry = packages.get(key)
+                if not isinstance(entry, dict) or entry.get("link"):
+                    return None
+                actual = self._recorded_local_source(root, entry)
+                if actual is not None and os.path.normcase(actual) == os.path.normcase(source):
+                    return installed
+                return None
+            if location == root:
+                return None
+            location = os.path.dirname(location)
+
+    def _workspace_refresh_candidates(self, root, directories, active, packages):
+        candidates = {}
+        for directory in directories:
+            for name, spec in active[directory].items():
+                if not self._valid_dependency_name(name):
+                    continue
+                source = self._local_dependency_source(directory, spec)
+                if source is None:
+                    continue
+                installed = self._workspace_installed_copy(root, directory, name, source, packages)
+                if installed is not None:
+                    candidates[installed] = source
+        return candidates
+
+    def _refresh_workspace_dependencies(self, install_dir, manifest):
+        """Use npm's installed tree to identify local copies in a workspace.
+
+        Return False for ordinary projects. For workspaces, fail closed when
+        the installed lockfile or npm's workspace membership cannot identify
+        the exact copy. Never infer a hoisted package's source from its name.
+        """
+        root, root_manifest = self._workspace_root(install_dir, manifest)
+        if root is None:
+            return False
+        if root != install_dir:
+            npm_root = self.subprocess_npm.resolve_project_root(self.install_dir)
+            if not isinstance(npm_root, str):
+                return True
+            if os.path.normcase(os.path.realpath(npm_root)) != os.path.normcase(root):
+                return False
+        metadata = self._workspace_metadata(root, os.path.join(root, "node_modules"))
+        if metadata is None:
+            return True
+        packages, names = metadata
+        # Seed only the root: membership must still be verified for the requested member.
+        manifests = self._workspace_manifests(root, {root: root_manifest}, packages, names, (install_dir, manifest))
+        if manifests is None or install_dir not in manifests:
+            return True
+        active, protected = self._workspace_dependency_views(root, manifests, packages)
+        directories = manifests if install_dir == root else (install_dir,)
+        candidates = self._workspace_refresh_candidates(root, directories, active, packages)
+        # Resolve all candidates first; multiple members can share one hoisted copy.
+        for installed, source in candidates.items():
+            self._remove_local_copy(installed, source, protected)
+        return True
+
     def _refresh_local_dependencies(self):
         """Refresh installed copies of direct local directory dependencies."""
-        dependencies, protected_specs = self._read_local_dependencies()
         install_dir = os.path.realpath(self.install_dir)
-        modules_dir = os.path.join(install_dir, "node_modules")
+        manifest = self._read_manifest(install_dir)
+        if self._refresh_workspace_dependencies(install_dir, manifest):
+            return
 
+        dependencies, protected_specs = self._read_local_dependencies(manifest)
+        modules_dir = os.path.join(install_dir, "node_modules")
         protected_sources = [
             path for spec in protected_specs if (path := self._local_dependency_source(install_dir, spec)) is not None
         ]
-
         if os.path.normcase(os.path.realpath(modules_dir)) != os.path.normcase(modules_dir):
             return
-
         for name, spec in dependencies.items():
+            if not self._valid_dependency_name(name):
+                continue
             local_source = self._local_dependency_source(install_dir, spec)
-
-            if local_source is None:
-                continue
-
-            if not re.fullmatch(
-                r"(?:@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9_~-][A-Za-z0-9._~-]*",
-                name,
-            ):
-                continue
-
-            if not os.path.isdir(local_source):
-                continue
-
-            if not os.path.isfile(os.path.join(local_source, "package.json")):
-                continue
-
             installed = os.path.join(modules_dir, *name.split("/"))
-
-            if not os.path.isdir(installed) or os.path.islink(installed):
-                continue
-
-            if os.path.normcase(os.path.realpath(installed)) != os.path.normcase(installed):
-                continue
-
-            if any(self._paths_overlap(installed, path) for path in protected_sources):
-                continue
-
-            LOG.debug("Refreshing local npm dependency: %s", name)
-
-            try:
-                shutil.rmtree(installed)
-            except OSError as ex:
-                raise ActionFailedError(str(ex)) from ex
+            self._remove_local_copy(installed, local_source, protected_sources)
 
 
 class NodejsNpmInstallAction(NodejsNpmInstallOrUpdateBaseAction):
