@@ -16,6 +16,22 @@ from aws_lambda_builders.workflows.nodejs_npm.utils import (
 
 class TestLocalDependencyRefresh(TestCase):
 
+    def _assert_dependency_layout(self, installed_package, dependency):
+        if installed_package.is_symlink():
+            self.assertEqual(installed_package.resolve(), dependency.resolve())
+        else:
+            self.assertNotEqual(installed_package.resolve(), dependency.resolve())
+
+    def _assert_before_rebuild(self, installed, artifact, original, updated):
+        # Linked dependencies reflect source edits immediately.
+        expected = updated if installed.parent.is_symlink() else original
+        self.assertEqual(installed.read_text(encoding="utf-8"), expected)
+
+        # In-source artifacts may link to the installed dependency.
+        # Independent copies must still contain the original content.
+        artifact_expected = expected if artifact.samefile(installed) else original
+        self.assertEqual(artifact.read_text(encoding="utf-8"), artifact_expected)
+
     @parameterized.expand(
         [
             (
@@ -193,12 +209,20 @@ class TestLocalDependencyRefresh(TestCase):
             build()
             installed = root / "node_modules" / "local-shared" / "index.js"
             artifact = artifacts / "node_modules" / "local-shared" / "index.js"
-            self.assertFalse(installed.parent.is_symlink())
+            installed_package = installed.parent
+
+            self._assert_dependency_layout(installed_package, dependency)
             self.assertFalse((member / "node_modules" / "local-shared").exists())
             self.assertEqual(installed.read_text(encoding="utf-8"), original)
             self.assertEqual(artifact.read_text(encoding="utf-8"), original)
             source.write_text(updated, encoding="utf-8")
+
+            self._assert_before_rebuild(installed, artifact, original, updated)
+
             build()
+
+            self._assert_dependency_layout(installed_package, dependency)
+
             self.assertEqual(installed.read_text(encoding="utf-8"), updated)
             self.assertEqual(artifact.read_text(encoding="utf-8"), updated)
             self.assertEqual(source.read_text(encoding="utf-8"), updated)
