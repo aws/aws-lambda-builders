@@ -27,7 +27,7 @@ class JavaMavenWorkflow(BaseWorkflow):
 
     CAPABILITY = Capability(language="java", dependency_manager="maven", application_framework=None)
 
-    EXCLUDED_FILES = (".aws-sam", ".git")
+    EXCLUDED_FILES = (".aws-sam", ".git", ".vs")
 
     DEFAULT_BUILD_DIR = BuildDirectory.SCRATCH
     BUILD_IN_SOURCE_SUPPORT = BuildInSourceSupport.NOT_SUPPORTED
