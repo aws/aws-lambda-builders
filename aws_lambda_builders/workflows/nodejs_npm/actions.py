@@ -221,22 +221,32 @@ class NodejsNpmInstallOrUpdateBaseAction(BaseAction):
         """Read the installed tree and ask npm for current workspace names."""
         hidden_lockfile = os.path.join(modules, ".package-lock.json")
         if os.path.normcase(os.path.realpath(modules)) != os.path.normcase(modules):
+            LOG.debug("Skipping workspace metadata: node_modules resolves to another path")
             return None
         try:
+            # Like npm, distrust the hidden lockfile when node_modules is newer.
+            # Manual changes can invalidate this metadata until the next npm install.
             if os.path.getmtime(hidden_lockfile) < os.path.getmtime(modules):
+                LOG.debug("Skipping workspace metadata: hidden lockfile is stale")
                 return None
             with open(hidden_lockfile, encoding="utf-8-sig") as lockfile:
                 lock = json.load(lockfile)
             if not isinstance(lock, dict) or lock.get("lockfileVersion") not in (2, 3):
+                LOG.debug("Skipping workspace metadata: unsupported hidden lockfile format")
                 return None
             packages = lock.get("packages")
             if not isinstance(packages, dict):
+                LOG.debug("Skipping workspace metadata: invalid packages mapping")
                 return None
             # Let npm expand workspace patterns rather than duplicating its globbing rules.
             names = json.loads(self.subprocess_npm.run(["pkg", "get", "name", "--workspaces", "--json"], cwd=root))
-        except (OSError, ValueError, NpmExecutionError):
+        except (OSError, ValueError, NpmExecutionError) as ex:
+            LOG.debug("Skipping workspace metadata: %s", type(ex).__name__)
             return None
-        return (packages, names) if isinstance(names, dict) and names else None
+        valid_names = isinstance(names, dict) and bool(names)
+        if not valid_names:
+            LOG.debug("Skipping workspace metadata: npm returned no valid workspace names")
+        return (packages, names) if valid_names else None
 
     def _workspace_member_path(self, root, modules, relative):
         """Accept only a real member directory inside the workspace root."""
@@ -349,16 +359,19 @@ class NodejsNpmInstallOrUpdateBaseAction(BaseAction):
         if root != install_dir:
             npm_root = self.subprocess_npm.resolve_project_root(self.install_dir)
             if not isinstance(npm_root, str):
+                LOG.debug("Skipping workspace refresh: npm project root could not be resolved")
                 return True
             if os.path.normcase(os.path.realpath(npm_root)) != os.path.normcase(root):
                 return False
         metadata = self._workspace_metadata(root, os.path.join(root, "node_modules"))
         if metadata is None:
+            LOG.debug("Skipping workspace refresh: installed metadata could not be verified")
             return True
         packages, names = metadata
         # Seed only the root: membership must still be verified for the requested member.
         manifests = self._workspace_manifests(root, {root: root_manifest}, packages, names, (install_dir, manifest))
         if manifests is None or install_dir not in manifests:
+            LOG.debug("Skipping workspace refresh: workspace membership could not be verified")
             return True
         active, protected = self._workspace_dependency_views(root, manifests, packages)
         directories = manifests if install_dir == root else (install_dir,)
