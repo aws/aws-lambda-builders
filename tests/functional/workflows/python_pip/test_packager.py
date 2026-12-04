@@ -334,6 +334,28 @@ class TestDependencyBuilder(object):
         for req in reqs:
             assert req in installed_packages
 
+    def test_can_expand_purelib_whl_with_underscore_in_name(self, tmpdir, pip_runner, osutils):
+        # The .data directory is named after the escaped distribution name in
+        # the wheel filename (foo_bar), not the PEP 503 normalized name (foo-bar).
+        reqs = ["foo_bar"]
+        pip, runner = pip_runner
+        appdir, builder = self._make_appdir_and_dependency_builder(reqs, tmpdir, runner)
+        requirements_file = os.path.join(appdir, "requirements.txt")
+        pip.packages_to_download(
+            expected_args=["-r", requirements_file, "--dest", mock.ANY, "--exists-action", "i"],
+            packages=["foo_bar-1.2-cp39-cp39-manylinux1_x86_64.whl"],
+            whl_contents=["foo_bar-1.2.data/purelib/foo_bar/"],
+        )
+
+        site_packages = os.path.join(appdir, ".chalice.", "site-packages")
+        with osutils.tempdir() as scratch_dir:
+            builder.build_site_packages(requirements_file, site_packages, scratch_dir)
+        installed_packages = os.listdir(site_packages)
+
+        pip.validate()
+        for req in reqs:
+            assert req in installed_packages
+
     def test_does_ignore_data(self, tmpdir, pip_runner, osutils):
         # Make sure the wheel installer does not copy the data directory
         # up to the root.
