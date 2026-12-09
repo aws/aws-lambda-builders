@@ -67,6 +67,19 @@ class TestDotnetCliPackageWorkflow(TestCase):
     def test_unzip_does_not_support_symlink_with_local_target(self):
         self._assert_symlink_entry_not_supported("target.txt")
 
+    def test_unzip_empty_zip(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            os.makedirs(output_dir)
+            with ZipFile(path_to_zip_file, "w"):
+                pass
+
+            OSUtils().unzip(path_to_zip_file, output_dir, permission=0o755)
+
+            self.assertEqual(os.listdir(output_dir), [])
+            self.assertFalse(os.path.exists(path_to_zip_file))
+
     def test_unzip_places_entries_under_output_dir(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path_to_zip_file = os.path.join(temp_dir, "myZip.zip")

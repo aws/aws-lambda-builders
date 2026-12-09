@@ -48,15 +48,10 @@ class OSUtils(object):
             # For each item in the zip file, extract the file and set permissions if available
             for file_info in zip_ref.infolist():
                 extracted_path = self._extract(file_info, output_dir, zip_ref)
+                self._set_permissions(file_info, extracted_path)
+                self._override_permissions(extracted_path, permission)
 
-                # If the extracted_path is a symlink, do not set the permissions. If the target of the symlink does not
-                # exist, then os.chmod will fail with FileNotFoundError
-                if not os.path.islink(extracted_path):
-                    self._set_permissions(file_info, extracted_path)
-                    self._override_permissions(extracted_path, permission)
-
-        if not os.path.islink(extracted_path):
-            self._override_permissions(output_dir, permission)
+        self._override_permissions(output_dir, permission)
 
         os.remove(zip_file_path)
 
@@ -102,7 +97,8 @@ class OSUtils(object):
         # files, so a symlink entry is not expected and is treated as unsupported.
         if self._is_symlink(file_info):
             raise ValueError(
-                f"Failed to extract '{file_info.filename}' from the zip file. Symlink entries are not supported"
+                f"Failed to extract '{file_info.filename}' from the zip file. Symlink entries are not supported. "
+                "Replace the symlink in your project with the file it points to and rebuild."
             )
 
         # zipfile builds the path of a regular entry under output_dir
