@@ -8,7 +8,7 @@ import platform
 import subprocess
 import zipfile
 
-from aws_lambda_builders.utils import decode, which
+from aws_lambda_builders.utils import which
 
 LOG = logging.getLogger(__name__)
 
@@ -48,15 +48,10 @@ class OSUtils(object):
             # For each item in the zip file, extract the file and set permissions if available
             for file_info in zip_ref.infolist():
                 extracted_path = self._extract(file_info, output_dir, zip_ref)
+                self._set_permissions(file_info, extracted_path)
+                self._override_permissions(extracted_path, permission)
 
-                # If the extracted_path is a symlink, do not set the permissions. If the target of the symlink does not
-                # exist, then os.chmod will fail with FileNotFoundError
-                if not os.path.islink(extracted_path):
-                    self._set_permissions(file_info, extracted_path)
-                    self._override_permissions(extracted_path, permission)
-
-        if not os.path.islink(extracted_path):
-            self._override_permissions(output_dir, permission)
+        self._override_permissions(output_dir, permission)
 
         os.remove(zip_file_path)
 
@@ -91,28 +86,23 @@ class OSUtils(object):
         -------
         string
             Returns the target path the Zip Entry was extracted to.
+
+        Raises
+        ------
+        ValueError
+            If the entry is a symlink
         """
 
-        # Handle any regular file/directory entries
-        if not self._is_symlink(file_info):
-            return zip_ref.extract(file_info, output_dir)
+        # The archive is created by `dotnet lambda package`, which stores the content of linked files as regular
+        # files, so a symlink entry is not expected and is treated as unsupported.
+        if self._is_symlink(file_info):
+            raise ValueError(
+                f"Failed to extract '{file_info.filename}' from the zip file. Symlink entries are not supported. "
+                "Replace the symlink in your project with the file it points to and rebuild."
+            )
 
-        source = decode(zip_ref.read(file_info.filename))
-        link_name = os.path.normpath(os.path.join(output_dir, file_info.filename))
-
-        # make leading dirs if needed
-        leading_dirs = os.path.dirname(link_name)
-        if not os.path.exists(leading_dirs):
-            os.makedirs(leading_dirs)
-
-        # If the link already exists, delete it or symlink() fails
-        if os.path.lexists(link_name):
-            os.remove(link_name)
-
-        # Create a symbolic link pointing to source named link_name.
-        os.symlink(source, link_name)
-
-        return link_name
+        # zipfile builds the path of a regular entry under output_dir
+        return zip_ref.extract(file_info, output_dir)
 
     def _override_permissions(self, path, permission):
         """
@@ -138,8 +128,8 @@ class OSUtils(object):
             Path where the file has been extracted to
         """
 
-        # Permission information is stored in first two bytes.
-        permission = zip_file_info.external_attr >> 16
+        # Permission information is stored in first two bytes. Only the 0o755 part of the mode is applied.
+        permission = (zip_file_info.external_attr >> 16) & 0o755
         if not permission:
             # Zips created on certain Windows machines, however, might not have any permission information on them.
             # Skip setting a permission on these files.

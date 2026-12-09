@@ -3,7 +3,6 @@ import platform
 import stat
 import tempfile
 from unittest import TestCase, skipIf
-from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
 from aws_lambda_builders.workflows.dotnet_clipackage.utils import OSUtils
@@ -35,25 +34,90 @@ class TestDotnetCliPackageWorkflow(TestCase):
                 # Assert that execute permissions are still applied
                 self.assertTrue(os.access(expected_output_file, os.X_OK))
 
-    @skipIf(platform.system().lower() == "windows", "Creating symlinks requires extra privileges on Windows")
-    @patch.dict("aws_lambda_builders.utils.os.environ", {}, clear=True)
-    @patch("aws_lambda_builders.utils.locale.getencoding", create=True, return_value="ANSI_X3.4-1968")
-    def test_unzip_keeps_non_ascii_symlink_target_under_c_locale(self, _):
-        # Under the C/POSIX locale the locale encoding is ASCII; the UTF-8 symlink target must still be
-        # decoded as UTF-8, otherwise the link points to a mangled (non-existent) path
-        target_name = "caf\u00e9.txt"
+    @staticmethod
+    def _symlink_info(name):
+        link_info = ZipInfo(name)
+        link_info.create_system = 3  # Unix
+        link_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        return link_info
+
+    def _assert_symlink_entry_not_supported(self, link_target):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            sibling_dir = os.path.join(temp_dir, "sibling")
+            os.makedirs(sibling_dir)
+            link_target = link_target.format(sibling_dir=sibling_dir)
+            with ZipFile(path_to_zip_file, "w") as myzip:
+                myzip.writestr(self._symlink_info("link"), link_target.encode("utf-8"))
+                myzip.writestr("link/file.txt", "Hello World!")
+
+            with self.assertRaisesRegex(ValueError, "Symlink entries are not supported"):
+                OSUtils().unzip(path_to_zip_file, output_dir)
+
+            self.assertFalse(os.path.lexists(os.path.join(output_dir, "link")))
+            self.assertEqual(os.listdir(sibling_dir), [])
+
+    def test_unzip_does_not_support_symlink_with_absolute_target(self):
+        self._assert_symlink_entry_not_supported("{sibling_dir}")
+
+    def test_unzip_does_not_support_symlink_with_parent_relative_target(self):
+        self._assert_symlink_entry_not_supported("../sibling")
+
+    def test_unzip_does_not_support_symlink_with_local_target(self):
+        self._assert_symlink_entry_not_supported("target.txt")
+
+    def test_unzip_empty_zip(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            os.makedirs(output_dir)
+            with ZipFile(path_to_zip_file, "w"):
+                pass
+
+            OSUtils().unzip(path_to_zip_file, output_dir, permission=0o755)
+
+            self.assertEqual(os.listdir(output_dir), [])
+            self.assertFalse(os.path.exists(path_to_zip_file))
+
+    def test_unzip_places_entries_under_output_dir(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "nested", "out")
+            with ZipFile(path_to_zip_file, "w") as myzip:
+                myzip.writestr("../parent.txt", "x")
+                myzip.writestr("/absolute.txt", "x")
+                myzip.writestr("a/../../nested.txt", "x")
+
+            OSUtils().unzip(path_to_zip_file, output_dir)
+
+            self.assertEqual(os.listdir(os.path.join(temp_dir, "nested")), ["out"])
+            self.assertTrue(os.path.isfile(os.path.join(output_dir, "parent.txt")))
+            self.assertTrue(os.path.isfile(os.path.join(output_dir, "absolute.txt")))
+            self.assertTrue(os.path.isfile(os.path.join(output_dir, "a", "nested.txt")))
+
+    @skipIf(platform.system().lower() == "windows", "Unix permission bits are not applied on Windows")
+    def test_unzip_applies_0o755_part_of_file_mode(self):
+        modes = {
+            "setuid": (0o4755, 0o755),
+            "setgid": (0o2755, 0o755),
+            "sticky": (0o1755, 0o755),
+            "group_other_write": (0o777, 0o755),
+            "regular": (0o644, 0o644),
+            "executable": (0o755, 0o755),
+        }
         with tempfile.TemporaryDirectory() as temp_dir:
             path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
             output_dir = os.path.join(temp_dir, "out")
             with ZipFile(path_to_zip_file, "w") as myzip:
-                myzip.writestr(target_name, "Hello World!")
-                link_info = ZipInfo("link")
-                link_info.create_system = 3  # Unix
-                link_info.external_attr = (stat.S_IFLNK | 0o777) << 16
-                myzip.writestr(link_info, target_name.encode("utf-8"))
+                for name, (requested_mode, _) in modes.items():
+                    file_info = ZipInfo(name)
+                    file_info.create_system = 3  # Unix
+                    file_info.external_attr = (stat.S_IFREG | requested_mode) << 16
+                    myzip.writestr(file_info, "x")
 
             OSUtils().unzip(path_to_zip_file, output_dir)
 
-            link = os.path.join(output_dir, "link")
-            self.assertEqual(os.readlink(link), target_name)
-            self.assertTrue(os.path.exists(link))
+            for name, (_, expected_mode) in modes.items():
+                actual_mode = stat.S_IMODE(os.stat(os.path.join(output_dir, name)).st_mode)
+                self.assertEqual(actual_mode, expected_mode, name)

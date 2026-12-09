@@ -157,7 +157,7 @@ class RunPackageAction(BaseAction):
             # with the workflow, unzip the zip file into the artifacts directory and then delete the zip archive.
             self.os_utils.unzip(zipfullpath, self.artifacts_dir)
 
-        except DotnetCLIExecutionError as ex:
+        except (DotnetCLIExecutionError, ValueError) as ex:
             raise ActionFailedError(str(ex))
 
     def _get_runtime(self):
