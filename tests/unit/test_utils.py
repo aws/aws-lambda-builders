@@ -417,12 +417,14 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
         hardlink.mode = 0o777
         hardlink.mtime = 1234567890
         cases = {
-            "retargeted": [self._link("a", "b/../outside/secret"), (hardlink, None), self._link("b", ".")],
-            "other_directory": [self._link("x/a", "../outside/secret"), (hardlink, None)],
+            "retargeted": ("a", [self._link("a", "b/../outside/secret"), (hardlink, None), self._link("b", ".")]),
+            "other_directory": ("x/a", [self._link("x/a", "../outside/secret"), (hardlink, None)]),
+            # tarfile normalizes the hardlink target when it looks up the member to copy
+            "dotdot_after_missing": ("y/../x/a", [self._link("x/a", "../outside/secret"), (hardlink, None)]),
         }
-        for case, members in cases.items():
+        for case, (linkname, members) in cases.items():
             with self.subTest(case=case):
-                hardlink.linkname = members[0][0].name
+                hardlink.linkname = linkname
                 self._write_tar(*members)
 
                 with self.assertRaises(tarfile.ExtractError):

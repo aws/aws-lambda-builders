@@ -383,9 +383,12 @@ def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike], extracted: Li
             link_base = os.path.join(real_unpack_dir, os.path.dirname(name)) if member.issym() else real_unpack_dir
             if not _resolves_inside(os.path.join(link_base, link)):
                 raise tarfile.ExtractError(f"Tar member {name!r} links outside {unpack_dir}: {link!r}")
-            if member.islnk() and _passes_through_symlink(unpack_dir, link):
+            if member.islnk() and (
+                _passes_through_symlink(unpack_dir, link) or _passes_through_symlink(unpack_dir, os.path.normpath(link))
+            ):
                 # for a dangling symlink, tarfile copies it to the hardlink's path, where its relative target
-                # is read from another directory, and then sets the member's mode and mtime through it
+                # is read from another directory, and then sets the member's mode and mtime through it.
+                # tarfile looks up the member to copy by the normalized name, so check that one as well.
                 raise tarfile.ExtractError(f"Tar hardlink {name!r} targets, or goes through, a symlink: {link!r}")
         extracted.append(name)
         yield member
