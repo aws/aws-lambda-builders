@@ -291,7 +291,8 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
         module_patch = patch.dict(tarfile.__dict__)
         module_patch.start()
         self.addCleanup(module_patch.stop)
-        del tarfile.data_filter
+        # Pythons before 3.10.12 / 3.11.4 (e.g. 3.10.11 on Windows) have no data_filter to remove
+        tarfile.__dict__.pop("data_filter", None)
         no_filter = getattr(tarfile, "fully_trusted_filter", None)
         filter_patch = patch.object(tarfile.TarFile, "extraction_filter", staticmethod(no_filter), create=True)
         filter_patch.start()
