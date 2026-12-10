@@ -283,9 +283,13 @@ def extract_tarfile(tarfile_path: Union[str, os.PathLike], unpack_dir: Union[str
         else:
             # Python < 3.10.12 / 3.11.4 has no extraction filters. extractall consumes this generator
             # lazily, so each member is checked against what earlier members already put on disk.
-            tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
             # A later member can change how an earlier, accepted link resolves (a -> b/../x, then b -> .),
-            # so check every extracted link again once all members are on disk.
+            # so check every extracted link again afterwards, also when a later member stops the extraction.
+            try:
+                tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
+            except BaseException:
+                _remove_links_outside(tar, unpack_dir, raise_error=False)
+                raise
             _remove_links_outside(tar, unpack_dir)
 
 
@@ -296,10 +300,10 @@ def _has_tar_data_filter() -> bool:
     return hasattr(tarfile, "data_filter")
 
 
-def _remove_links_outside(tar, unpack_dir: Union[str, os.PathLike]) -> None:
+def _remove_links_outside(tar, unpack_dir: Union[str, os.PathLike], raise_error: bool = True) -> None:
     """
-    Removes each symlink extracted from tar that now resolves outside unpack_dir, then raises
-    tarfile.ExtractError naming them. Links already in unpack_dir before extraction are left alone.
+    Removes each symlink extracted from tar that now resolves outside unpack_dir, then, if raise_error,
+    raises tarfile.ExtractError naming them. Links already in unpack_dir before extraction are left alone.
     Used only when tarfile.data_filter is not available.
     """
     import tarfile
@@ -322,7 +326,7 @@ def _remove_links_outside(tar, unpack_dir: Union[str, os.PathLike]) -> None:
 
     for name in outside:
         os.unlink(os.path.join(unpack_dir, name))
-    if outside:
+    if outside and raise_error:
         raise tarfile.ExtractError(f"Tar members link outside {unpack_dir}: {', '.join(sorted(outside))}")
 
 
