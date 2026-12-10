@@ -1,6 +1,7 @@
 import io
 import os
 import platform
+import shutil
 import stat
 import sys
 import tarfile
@@ -403,6 +404,59 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
                 self.assertEqual(os.listdir(self.outside_dir), [])
                 for name in os.listdir(self.unpack_dir):
                     os.unlink(self.unpack_dir / name)
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_removes_hardlink_to_symlink_that_resolves_outside(self):
+        # The symlink is dangling when 'h' is extracted, so tarfile extracts 'h' as a copy of the symlink,
+        # with the same relative target but resolved from h's own directory.
+        cases = {
+            "retargeted": [
+                self._link("a", "b/../outside"),
+                self._link("h", "a", link_type=tarfile.LNKTYPE),
+                self._link("b", "."),
+            ],
+            "other_directory": [
+                self._link("x/a", "../missing"),
+                self._link("h", "x/a", link_type=tarfile.LNKTYPE),
+            ],
+        }
+        for case, members in cases.items():
+            with self.subTest(case=case):
+                self._write_tar(*members)
+
+                with self.assertRaises(tarfile.ExtractError):
+                    utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+                self.assertFalse(os.path.lexists(self.unpack_dir / "h"))
+                shutil.rmtree(self.unpack_dir)
+                self.unpack_dir.mkdir()
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_removes_every_retargeted_symlink_when_a_name_repeats(self):
+        self._write_tar(
+            self._link("a", "b/../outside"),
+            self._link("a", "b/../outside"),
+            self._link("c", "b/../outside"),
+            self._link("b", "."),
+        )
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertFalse(os.path.lexists(self.unpack_dir / "a"))
+        self.assertFalse(os.path.lexists(self.unpack_dir / "c"))
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_keeps_existing_link_named_like_a_member_that_was_not_extracted(self):
+        os.symlink(str(self.outside_dir), str(self.unpack_dir / "keep"))
+        fifo = tarfile.TarInfo("p")
+        fifo.type = tarfile.FIFOTYPE
+        self._write_tar((fifo, None), self._link("keep", "file.txt"))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertTrue(os.path.islink(self.unpack_dir / "keep"))
 
     def test_rejects_hardlink_pointing_outside(self):
         self._write_tar(self._link("hard", "../outside/secret", link_type=tarfile.LNKTYPE))
