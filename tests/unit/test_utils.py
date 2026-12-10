@@ -347,6 +347,47 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
 
         self.assertEqual(os.listdir(self.outside_dir), [])
 
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_rejects_symlink_retargeted_outside_by_a_later_member(self):
+        # 'a' resolves inside while 'b' does not exist yet; 'b -> .' then makes it point outside
+        self._write_tar(self._link("a", "b/../outside"), self._link("b", "."))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertFalse(os.path.lexists(self.unpack_dir / "a"))
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_rejects_nested_symlink_retargeted_outside_by_later_members(self):
+        self._write_tar(
+            self._link("a", "b/c/d/../../../outside"),
+            self._link("b", "."),
+            self._link("c", "."),
+            self._link("d", "."),
+        )
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertFalse(os.path.lexists(self.unpack_dir / "a"))
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_allows_symlink_chain_that_stays_inside(self):
+        self._write_tar(self._file("sub/file.txt"), self._link("a", "b/file.txt"), self._link("b", "sub"))
+
+        utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertEqual((self.unpack_dir / "a").read_bytes(), b"x")
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_keeps_links_already_in_unpack_dir(self):
+        os.symlink(str(self.outside_dir), str(self.unpack_dir / "existing"))
+        self._write_tar(self._file("file.txt"))
+
+        utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertTrue(os.path.islink(self.unpack_dir / "existing"))
+
     def test_rejects_hardlink_pointing_outside(self):
         self._write_tar(self._link("hard", "../outside/secret", link_type=tarfile.LNKTYPE))
 

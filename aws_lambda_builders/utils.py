@@ -284,6 +284,9 @@ def extract_tarfile(tarfile_path: Union[str, os.PathLike], unpack_dir: Union[str
             # Python < 3.10.12 / 3.11.4 has no extraction filters. extractall consumes this generator
             # lazily, so each member is checked against what earlier members already put on disk.
             tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
+            # A later member can change how an earlier, accepted link resolves (a -> b/../x, then b -> .),
+            # so check every extracted link again once all members are on disk.
+            _remove_links_outside(tar, unpack_dir)
 
 
 def _has_tar_data_filter() -> bool:
@@ -291,6 +294,36 @@ def _has_tar_data_filter() -> bool:
     import tarfile
 
     return hasattr(tarfile, "data_filter")
+
+
+def _remove_links_outside(tar, unpack_dir: Union[str, os.PathLike]) -> None:
+    """
+    Removes each symlink extracted from tar that now resolves outside unpack_dir, then raises
+    tarfile.ExtractError naming them. Links already in unpack_dir before extraction are left alone.
+    Used only when tarfile.data_filter is not available.
+    """
+    import tarfile
+
+    real_unpack_dir = os.path.realpath(unpack_dir)
+    outside = []
+    for member in tar.getmembers():
+        if not member.issym():
+            continue
+        path = os.path.join(unpack_dir, member.name)
+        if not os.path.islink(path):
+            continue
+        try:
+            inside = os.path.commonpath([real_unpack_dir, os.path.realpath(path)]) == real_unpack_dir
+        except ValueError:
+            # different drives (Windows)
+            inside = False
+        if not inside:
+            outside.append(member.name)
+
+    for name in outside:
+        os.unlink(os.path.join(unpack_dir, name))
+    if outside:
+        raise tarfile.ExtractError(f"Tar members link outside {unpack_dir}: {', '.join(sorted(outside))}")
 
 
 def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike]):
