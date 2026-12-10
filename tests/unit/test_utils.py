@@ -458,6 +458,48 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
 
         self.assertTrue(os.path.islink(self.unpack_dir / "keep"))
 
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_rejects_directory_member_at_or_under_a_symlink(self):
+        # extractall sets directory modes and times last, following symlinks; 'b -> .' retargets 'a'
+        # to ../outside before that pass
+        (self.outside_dir / "d").mkdir()
+
+        def directory(name):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o700
+            return info, None
+
+        cases = {
+            "at_link": (
+                self.outside_dir,
+                [self._link("a", "b/../outside"), directory("a"), self._link("b", ".")],
+            ),
+            # 'a' points at an existing directory when 'a/d' is extracted, and is replaced afterwards
+            "under_link": (
+                self.outside_dir / "d",
+                [
+                    self._file("sub/d/f"),
+                    self._link("a", "sub"),
+                    directory("a/d"),
+                    self._link("a", "b/../outside"),
+                    self._link("b", "."),
+                ],
+            ),
+        }
+        for case, (outside_target, members) in cases.items():
+            with self.subTest(case=case):
+                before = os.stat(outside_target)
+                self._write_tar(*members)
+
+                with self.assertRaises(tarfile.ExtractError):
+                    utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+                after = os.stat(outside_target)
+                self.assertEqual((after.st_mode, after.st_mtime), (before.st_mode, before.st_mtime))
+                shutil.rmtree(self.unpack_dir)
+                self.unpack_dir.mkdir()
+
     def test_rejects_hardlink_pointing_outside(self):
         self._write_tar(self._link("hard", "../outside/secret", link_type=tarfile.LNKTYPE))
 

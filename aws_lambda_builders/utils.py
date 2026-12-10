@@ -334,6 +334,16 @@ def _remove_links_outside(extracted: List[str], unpack_dir: Union[str, os.PathLi
         raise tarfile.ExtractError(f"Tar members link outside {unpack_dir}: {', '.join(sorted(outside))}")
 
 
+def _passes_through_symlink(unpack_dir: Union[str, os.PathLike], name: str) -> bool:
+    """True if name, or any of its leading components, is currently a symlink under unpack_dir"""
+    path = str(unpack_dir)
+    for part in Path(name).parts:
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            return True
+    return False
+
+
 def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike], extracted: List[str]):
     """
     Yields the members of an open tarfile, raising tarfile.ExtractError for any member that would
@@ -361,6 +371,10 @@ def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike], extracted: Li
             raise tarfile.ExtractError(f"Tar member {name!r} would be extracted outside {unpack_dir}")
         if member.isdev():
             raise tarfile.ExtractError(f"Tar member {name!r} is a device or FIFO")
+        if member.isdir() and _passes_through_symlink(unpack_dir, name):
+            # extractall sets directory modes and times in a final pass, following symlinks, so a later
+            # member could retarget the link before that pass and the change would land outside unpack_dir
+            raise tarfile.ExtractError(f"Tar directory member {name!r} is, or is under, a symlink")
         if member.issym() or member.islnk():
             link = member.linkname
             if link.startswith(("/", "\\")) or os.path.isabs(link):
