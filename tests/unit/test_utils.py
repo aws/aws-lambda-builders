@@ -1,11 +1,13 @@
+import io
 import os
 import platform
 import stat
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import patch, Mock, MagicMock
 
 from aws_lambda_builders import utils
@@ -270,6 +272,113 @@ class TestIsWithinDirectory(TestCase):
     @patch("aws_lambda_builders.utils.os.path.commonpath", side_effect=ValueError("different drives"))
     def test_paths_on_different_drives_are_not_within(self, _):
         self.assertFalse(utils._is_within_directory("C:\\my\\path", "D:\\file"))
+
+
+class TestExtractTarfileWithoutDataFilter(TestCase):
+    """Runs extract_tarfile as on Pythons without tarfile.data_filter (< 3.10.12 / 3.11.4)."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.unpack_dir = root / "unpack"
+        self.outside_dir = root / "outside"
+        self.unpack_dir.mkdir()
+        self.outside_dir.mkdir()
+        self.tar_path = str(root / "test.tar")
+
+        # Remove data_filter, and make newer Pythons extract without any filter (as old Pythons do),
+        # so only the fallback's own checks are exercised.
+        module_patch = patch.dict(tarfile.__dict__)
+        module_patch.start()
+        self.addCleanup(module_patch.stop)
+        del tarfile.data_filter
+        no_filter = getattr(tarfile, "fully_trusted_filter", None)
+        filter_patch = patch.object(tarfile.TarFile, "extraction_filter", staticmethod(no_filter), create=True)
+        filter_patch.start()
+        self.addCleanup(filter_patch.stop)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _write_tar(self, *members):
+        with tarfile.open(self.tar_path, "w") as tar:
+            for info, data in members:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+
+    @staticmethod
+    def _file(name, data=b"x"):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        return info, data
+
+    @staticmethod
+    def _link(name, target, link_type=tarfile.SYMTYPE):
+        info = tarfile.TarInfo(name)
+        info.type = link_type
+        info.linkname = target
+        return info, None
+
+    def test_extracts_regular_files(self):
+        self._write_tar(self._file("a.txt", b"a"), self._file("dir/b.txt", b"b"))
+
+        utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertEqual((self.unpack_dir / "a.txt").read_bytes(), b"a")
+        self.assertEqual((self.unpack_dir / "dir" / "b.txt").read_bytes(), b"b")
+
+    def test_rejects_symlink_pointing_outside(self):
+        self._write_tar(self._link("link", "../outside"))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertFalse(os.path.lexists(self.unpack_dir / "link"))
+
+    def test_rejects_symlink_with_absolute_target(self):
+        self._write_tar(self._link("link", str(self.outside_dir)))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+    def test_rejects_write_through_symlink_pointing_outside(self):
+        self._write_tar(self._link("link", "../outside"), self._file("link/file.txt"))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertEqual(os.listdir(self.outside_dir), [])
+
+    def test_rejects_hardlink_pointing_outside(self):
+        self._write_tar(self._link("hard", "../outside/secret", link_type=tarfile.LNKTYPE))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+    def test_rejects_absolute_member_name(self):
+        self._write_tar(self._file(str(self.outside_dir / "file.txt")))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertEqual(os.listdir(self.outside_dir), [])
+
+    def test_rejects_fifo_member(self):
+        info = tarfile.TarInfo("fifo")
+        info.type = tarfile.FIFOTYPE
+        self._write_tar((info, None))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_allows_symlink_inside_unpack_dir(self):
+        self._write_tar(self._file("dir/target.txt", b"t"), self._link("dir/link", "target.txt"))
+
+        utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        link = self.unpack_dir / "dir" / "link"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.read_bytes(), b"t")
 
 
 class TestWhich(TestCase):

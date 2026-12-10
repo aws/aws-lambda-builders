@@ -281,7 +281,46 @@ def extract_tarfile(tarfile_path: Union[str, os.PathLike], unpack_dir: Union[str
         if hasattr(tarfile, "data_filter"):
             tar.extractall(unpack_dir, filter="data")
         else:
-            tar.extractall(unpack_dir)
+            # Python < 3.10.12 / 3.11.4 has no extraction filters. extractall consumes this generator
+            # lazily, so each member is checked against what earlier members already put on disk.
+            tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
+
+
+def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike]):
+    """
+    Yields the members of an open tarfile, raising tarfile.ExtractError for any member that would
+    be written, or would link, outside unpack_dir, and for device and FIFO members.
+    Used only when tarfile.data_filter is not available.
+    """
+    import tarfile
+
+    real_unpack_dir = os.path.realpath(unpack_dir)
+
+    def _resolves_inside(path: str) -> bool:
+        real_path = os.path.realpath(path)
+        try:
+            return os.path.commonpath([real_unpack_dir, real_path]) == real_unpack_dir
+        except ValueError:
+            # different drives (Windows)
+            return False
+
+    for member in tar:
+        name = member.name
+        if name.startswith(("/", "\\")) or os.path.isabs(name):
+            raise tarfile.ExtractError(f"Tar member {name!r} has an absolute path")
+        if not _resolves_inside(os.path.join(real_unpack_dir, name)):
+            raise tarfile.ExtractError(f"Tar member {name!r} would be extracted outside {unpack_dir}")
+        if member.isdev():
+            raise tarfile.ExtractError(f"Tar member {name!r} is a device or FIFO")
+        if member.issym() or member.islnk():
+            link = member.linkname
+            if link.startswith(("/", "\\")) or os.path.isabs(link):
+                raise tarfile.ExtractError(f"Tar member {name!r} links to absolute path {link!r}")
+            # symlink targets are relative to the link's own directory, hardlink targets to the archive root
+            link_base = os.path.join(real_unpack_dir, os.path.dirname(name)) if member.issym() else real_unpack_dir
+            if not _resolves_inside(os.path.join(link_base, link)):
+                raise tarfile.ExtractError(f"Tar member {name!r} links outside {unpack_dir}: {link!r}")
+        yield member
 
 
 def _locale_encoding() -> str:
