@@ -278,12 +278,19 @@ def extract_tarfile(tarfile_path: Union[str, os.PathLike], unpack_dir: Union[str
             if not _is_within_directory(unpack_dir, member_path):
                 raise tarfile.ExtractError("Attempted Path Traversal in Tar File")
 
-        if hasattr(tarfile, "data_filter"):
+        if _has_tar_data_filter():
             tar.extractall(unpack_dir, filter="data")
         else:
             # Python < 3.10.12 / 3.11.4 has no extraction filters. extractall consumes this generator
             # lazily, so each member is checked against what earlier members already put on disk.
             tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
+
+
+def _has_tar_data_filter() -> bool:
+    """True if tarfile supports extraction filters (Python 3.10.12+, 3.11.4+, 3.12+)"""
+    import tarfile
+
+    return hasattr(tarfile, "data_filter")
 
 
 def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike]):

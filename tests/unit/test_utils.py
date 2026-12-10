@@ -286,13 +286,11 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
         self.outside_dir.mkdir()
         self.tar_path = str(root / "test.tar")
 
-        # Remove data_filter, and make newer Pythons extract without any filter (as old Pythons do),
+        # Take the fallback path, and make newer Pythons extract without any filter (as old Pythons do),
         # so only the fallback's own checks are exercised.
-        module_patch = patch.dict(tarfile.__dict__)
-        module_patch.start()
-        self.addCleanup(module_patch.stop)
-        # Pythons before 3.10.12 / 3.11.4 (e.g. 3.10.11 on Windows) have no data_filter to remove
-        tarfile.__dict__.pop("data_filter", None)
+        data_filter_patch = patch("aws_lambda_builders.utils._has_tar_data_filter", return_value=False)
+        data_filter_patch.start()
+        self.addCleanup(data_filter_patch.stop)
         no_filter = getattr(tarfile, "fully_trusted_filter", None)
         filter_patch = patch.object(tarfile.TarFile, "extraction_filter", staticmethod(no_filter), create=True)
         filter_patch.start()
