@@ -788,6 +788,7 @@ class TestPythonUvWorkflow(TestCase):
         warnings = [record.getMessage() for record in logs.records if "bogus-key" in record.getMessage()]
         # uv repeats it on lock, export and install; the build shows it once
         self.assertEqual(len(warnings), 1, warnings)
-        self.assertTrue(warnings[0].startswith("uv warning: Failed to parse `pyproject.toml`"), warnings[0])
+        # uv 0.13.14 reworded this from "Failed to parse `pyproject.toml`" to "Ignoring unknown setting ..."
+        self.assertTrue(warnings[0].startswith("uv warning: "), warnings[0])
         self.assertIn("unknown field `bogus-key`", warnings[0])
         self.assertIn("six.py", os.listdir(self.artifacts_dir))
