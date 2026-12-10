@@ -304,9 +304,9 @@ def _has_tar_data_filter() -> bool:
 def _remove_links_outside(extracted: List[str], unpack_dir: Union[str, os.PathLike], raise_error: bool = True) -> None:
     """
     Removes each extracted member that is a symlink on disk and now resolves outside unpack_dir, then,
-    if raise_error, raises tarfile.ExtractError naming them. Any member type is checked, because tarfile
-    extracts a hardlink to a not-yet-resolvable symlink as a copy of that symlink. Members that were not
-    extracted, and links already in unpack_dir before extraction, are left alone.
+    if raise_error, raises tarfile.ExtractError naming them. Any member type is checked, not only symlink
+    members. Members that were not extracted, and links already in unpack_dir before extraction, are
+    left alone.
     Used only when tarfile.data_filter is not available.
     """
     import tarfile
@@ -383,6 +383,10 @@ def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike], extracted: Li
             link_base = os.path.join(real_unpack_dir, os.path.dirname(name)) if member.issym() else real_unpack_dir
             if not _resolves_inside(os.path.join(link_base, link)):
                 raise tarfile.ExtractError(f"Tar member {name!r} links outside {unpack_dir}: {link!r}")
+            if member.islnk() and _passes_through_symlink(unpack_dir, link):
+                # for a dangling symlink, tarfile copies it to the hardlink's path, where its relative target
+                # is read from another directory, and then sets the member's mode and mtime through it
+                raise tarfile.ExtractError(f"Tar hardlink {name!r} targets, or goes through, a symlink: {link!r}")
         extracted.append(name)
         yield member
 

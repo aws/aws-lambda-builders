@@ -406,28 +406,30 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
                     os.unlink(self.unpack_dir / name)
 
     @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
-    def test_removes_hardlink_to_symlink_that_resolves_outside(self):
-        # The symlink is dangling when 'h' is extracted, so tarfile extracts 'h' as a copy of the symlink,
-        # with the same relative target but resolved from h's own directory.
+    def test_rejects_hardlink_to_symlink(self):
+        # A dangling symlink makes tarfile extract the hardlink 'h' as a copy of the symlink, with the same
+        # relative target read from h's own directory, and then set h's mode and mtime through it.
+        secret = self.outside_dir / "secret"
+        secret.write_bytes(b"s")
+        os.chmod(secret, 0o600)
+        os.utime(secret, (1000000000, 1000000000))
+        hardlink, _ = self._link("h", "a", link_type=tarfile.LNKTYPE)
+        hardlink.mode = 0o777
+        hardlink.mtime = 1234567890
         cases = {
-            "retargeted": [
-                self._link("a", "b/../outside"),
-                self._link("h", "a", link_type=tarfile.LNKTYPE),
-                self._link("b", "."),
-            ],
-            "other_directory": [
-                self._link("x/a", "../missing"),
-                self._link("h", "x/a", link_type=tarfile.LNKTYPE),
-            ],
+            "retargeted": [self._link("a", "b/../outside/secret"), (hardlink, None), self._link("b", ".")],
+            "other_directory": [self._link("x/a", "../outside/secret"), (hardlink, None)],
         }
         for case, members in cases.items():
             with self.subTest(case=case):
+                hardlink.linkname = members[0][0].name
                 self._write_tar(*members)
 
                 with self.assertRaises(tarfile.ExtractError):
                     utils.extract_tarfile(self.tar_path, self.unpack_dir)
 
                 self.assertFalse(os.path.lexists(self.unpack_dir / "h"))
+                self.assertEqual((secret.stat().st_mode & 0o777, secret.stat().st_mtime), (0o600, 1000000000))
                 shutil.rmtree(self.unpack_dir)
                 self.unpack_dir.mkdir()
 
