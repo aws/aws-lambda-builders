@@ -7,9 +7,10 @@ import locale
 import logging
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
-from typing import Callable, List, Optional, Set, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 from aws_lambda_builders.architecture import ARM64
 
@@ -284,14 +285,15 @@ def extract_tarfile(tarfile_path: Union[str, os.PathLike], unpack_dir: Union[str
             # Python < 3.10.12 / 3.11.4 has no extraction filters. extractall consumes this generator
             # lazily, so each member is checked against what earlier members already put on disk.
             # A later member can change how an earlier, accepted link resolves (a -> b/../x, then b -> .),
-            # so check every extracted link again afterwards, also when a later member stops the extraction.
-            extracted: List[str] = []
+            # so check every link the extraction created again afterwards, also when a later member stops
+            # the extraction.
+            existing_links = _symlinks_under(unpack_dir)
             try:
-                tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir, extracted))
+                tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
             except BaseException:
-                _remove_links_outside(extracted, unpack_dir, raise_error=False)
+                _remove_links_outside(unpack_dir, existing_links, raise_error=False)
                 raise
-            _remove_links_outside(extracted, unpack_dir)
+            _remove_links_outside(unpack_dir, existing_links)
 
 
 def _has_tar_data_filter() -> bool:
@@ -301,21 +303,37 @@ def _has_tar_data_filter() -> bool:
     return hasattr(tarfile, "data_filter")
 
 
-def _remove_links_outside(extracted: List[str], unpack_dir: Union[str, os.PathLike], raise_error: bool = True) -> None:
+def _symlinks_under(directory: Union[str, os.PathLike]) -> Dict[str, Tuple[int, int, str]]:
     """
-    Removes each extracted member that is a symlink on disk and now resolves outside unpack_dir, then,
-    if raise_error, raises tarfile.ExtractError naming them. Any member type is checked, not only symlink
-    members. Members that were not extracted, and links already in unpack_dir before extraction, are
-    left alone.
+    Maps the path of each symlink physically under directory (symlinked directories are not followed)
+    to its (st_dev, st_ino, target), so a link replaced at the same path is told apart from the original
+    even when the file system reuses the inode number.
+    """
+    links = {}
+    for root, dirs, files in os.walk(directory):
+        for entry in dirs + files:
+            path = os.path.join(root, entry)
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                links[path] = (info.st_dev, info.st_ino, os.readlink(path))
+    return links
+
+
+def _remove_links_outside(
+    unpack_dir: Union[str, os.PathLike], existing_links: Dict[str, Tuple[int, int, str]], raise_error: bool = True
+) -> None:
+    """
+    Removes each symlink under unpack_dir that is not in existing_links (the links there before extraction)
+    and resolves outside unpack_dir, then, if raise_error, raises tarfile.ExtractError naming them.
+    Walks the directory itself rather than member names, so no name spelling can reach outside it.
     Used only when tarfile.data_filter is not available.
     """
     import tarfile
 
     real_unpack_dir = os.path.realpath(unpack_dir)
     outside = []
-    for name in dict.fromkeys(extracted):
-        path = os.path.join(unpack_dir, name)
-        if not os.path.islink(path):
+    for path, identity in _symlinks_under(unpack_dir).items():
+        if existing_links.get(path) == identity:
             continue
         try:
             inside = os.path.commonpath([real_unpack_dir, os.path.realpath(path)]) == real_unpack_dir
@@ -323,15 +341,13 @@ def _remove_links_outside(extracted: List[str], unpack_dir: Union[str, os.PathLi
             # different drives (Windows)
             inside = False
         if not inside:
-            outside.append(name)
+            outside.append(path)
 
-    for name in outside:
-        path = os.path.join(unpack_dir, name)
-        # the same entry can appear under two spellings ("a", "./a")
-        if os.path.islink(path):
-            os.unlink(path)
+    for path in outside:
+        os.unlink(path)
     if outside and raise_error:
-        raise tarfile.ExtractError(f"Tar members link outside {unpack_dir}: {', '.join(sorted(outside))}")
+        names = ", ".join(sorted(os.path.relpath(path, unpack_dir) for path in outside))
+        raise tarfile.ExtractError(f"Tar members link outside {unpack_dir}: {names}")
 
 
 def _passes_through_symlink(unpack_dir: Union[str, os.PathLike], name: str) -> bool:
@@ -344,11 +360,10 @@ def _passes_through_symlink(unpack_dir: Union[str, os.PathLike], name: str) -> b
     return False
 
 
-def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike], extracted: List[str]):
+def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike]):
     """
     Yields the members of an open tarfile, raising tarfile.ExtractError for any member that would
     be written, or would link, outside unpack_dir, and for device and FIFO members.
-    Appends the name of each yielded member to extracted.
     Used only when tarfile.data_filter is not available.
     """
     import tarfile
@@ -390,7 +405,6 @@ def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike], extracted: Li
                 # is read from another directory, and then sets the member's mode and mtime through it.
                 # tarfile looks up the member to copy by the normalized name, so check that one as well.
                 raise tarfile.ExtractError(f"Tar hardlink {name!r} targets, or goes through, a symlink: {link!r}")
-        extracted.append(name)
         yield member
 
 

@@ -504,6 +504,38 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
                 shutil.rmtree(self.unpack_dir)
                 self.unpack_dir.mkdir()
 
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_removes_existing_link_replaced_by_one_that_resolves_outside(self):
+        (self.unpack_dir / "sub").mkdir()
+        os.symlink("sub", str(self.unpack_dir / "p"))
+        self._write_tar(self._link("p", "b/../outside"), self._link("b", "."))
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertFalse(os.path.lexists(self.unpack_dir / "p"))
+
+    @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
+    def test_recheck_does_not_follow_links_out_of_unpack_dir(self):
+        # 'x' is created under another spelling, 'x/editor' is written while 'x -> sub', then 'x' is retargeted
+        # outside and the spelling 'sub2/../x' stops naming 'x'. The recheck must not reach outside/editor.
+        os.symlink(str(self.outside_dir / "elsewhere"), str(self.outside_dir / "editor"))
+        self._write_tar(
+            self._file("sub/f"),
+            self._link("sub2", "sub"),
+            self._link("sub2/../x", "sub"),
+            self._file("x/editor"),
+            self._link("x", "y/../outside"),
+            self._link("y", "."),
+            self._link("sub2", "sub/missing"),
+        )
+
+        with self.assertRaises(tarfile.ExtractError):
+            utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        self.assertTrue(os.path.islink(self.outside_dir / "editor"))
+        self.assertFalse(os.path.lexists(self.unpack_dir / "x"))
+
     def test_rejects_hardlink_pointing_outside(self):
         self._write_tar(self._link("hard", "../outside/secret", link_type=tarfile.LNKTYPE))
 
