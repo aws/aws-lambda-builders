@@ -463,7 +463,7 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
         self.assertTrue(os.path.islink(self.unpack_dir / "keep"))
 
     @skipIf(platform.system().lower() == "windows", "creating symlinks needs extra privileges on Windows")
-    def test_rejects_directory_member_at_or_under_a_symlink(self):
+    def test_rejects_directory_member_that_could_become_a_symlink(self):
         # extractall sets directory modes and times last, following symlinks; 'b -> .' retargets 'a'
         # to ../outside before that pass
         (self.outside_dir / "d").mkdir()
@@ -478,6 +478,11 @@ class TestExtractTarfileWithoutDataFilter(TestCase):
             "at_link": (
                 self.outside_dir,
                 [self._link("a", "b/../outside"), directory("a"), self._link("b", ".")],
+            ),
+            # a later symlink member replaces the regular file 'a'
+            "over_file": (
+                self.outside_dir,
+                [self._file("a"), directory("a"), self._link("a", "b/../outside"), self._link("b", ".")],
             ),
             # 'a' points at an existing directory when 'a/d' is extracted, and is replaced afterwards
             "under_link": (

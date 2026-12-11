@@ -386,10 +386,15 @@ def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike]):
             raise tarfile.ExtractError(f"Tar member {name!r} would be extracted outside {unpack_dir}")
         if member.isdev():
             raise tarfile.ExtractError(f"Tar member {name!r} is a device or FIFO")
-        if member.isdir() and _passes_through_symlink(unpack_dir, name):
+        if member.isdir():
             # extractall sets directory modes and times in a final pass, following symlinks, so a later
-            # member could retarget the link before that pass and the change would land outside unpack_dir
-            raise tarfile.ExtractError(f"Tar directory member {name!r} is, or is under, a symlink")
+            # member could retarget the link before that pass and the change would land outside unpack_dir.
+            # A regular file at the path can be replaced by such a link too; a real directory cannot.
+            dir_path = os.path.join(unpack_dir, name)
+            if _passes_through_symlink(unpack_dir, name):
+                raise tarfile.ExtractError(f"Tar directory member {name!r} is, or is under, a symlink")
+            if os.path.lexists(dir_path) and not os.path.isdir(dir_path):
+                raise tarfile.ExtractError(f"Tar directory member {name!r} would replace a file")
         if member.issym() or member.islnk():
             link = member.linkname
             if link.startswith(("/", "\\")) or os.path.isabs(link):
