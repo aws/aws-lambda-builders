@@ -1,11 +1,14 @@
+import io
 import os
 import platform
+import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import patch, Mock, MagicMock
 
 from aws_lambda_builders import utils
@@ -270,6 +273,499 @@ class TestIsWithinDirectory(TestCase):
     @patch("aws_lambda_builders.utils.os.path.commonpath", side_effect=ValueError("different drives"))
     def test_paths_on_different_drives_are_not_within(self, _):
         self.assertFalse(utils._is_within_directory("C:\\my\\path", "D:\\file"))
+
+
+SKIP_SYMLINKS = platform.system().lower() == "windows"
+SKIP_SYMLINKS_REASON = "creating symlinks needs extra privileges on Windows"
+
+
+def _tar_member(kind, name, arg=None, mode=0o644, mtime=1234567890):
+    info = tarfile.TarInfo(name)
+    info.mode = mode
+    info.mtime = mtime
+    data = None
+    if kind == "file":
+        data = b"x" if arg is None else arg
+        info.size = len(data)
+    elif kind == "dir":
+        info.type = tarfile.DIRTYPE
+    elif kind in ("sym", "hard"):
+        info.type = tarfile.SYMTYPE if kind == "sym" else tarfile.LNKTYPE
+        info.linkname = arg
+    else:
+        info.type = {"fifo": tarfile.FIFOTYPE, "chr": tarfile.CHRTYPE, "blk": tarfile.BLKTYPE}[kind]
+    return info, data
+
+
+class TestExtractTarfileWithoutDataFilter(TestCase):
+    """extract_tarfile as on Pythons whose tarfile has no fixed data filter: _extract_tar_members does the work"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.temp_dir.name))
+        self.unpack_dir = self.root / "unpack"
+        self.outside_dir = self.root / "outside"
+        self.unpack_dir.mkdir()
+        self.outside_dir.mkdir()
+        (self.outside_dir / "d").mkdir()
+        self.secret = self.outside_dir / "secret"
+        self.secret.write_bytes(b"s")
+        os.chmod(self.secret, 0o600)
+        if not SKIP_SYMLINKS:
+            os.symlink(str(self.outside_dir / "elsewhere"), str(self.outside_dir / "editor"))
+        for path in (self.secret, self.outside_dir / "d", self.outside_dir):
+            os.utime(path, (1000000000, 1000000000))
+        self.tar_path = str(self.root / "test.tar")
+
+        no_filter_patch = patch("aws_lambda_builders.utils._use_tar_data_filter", return_value=False)
+        no_filter_patch.start()
+        self.addCleanup(no_filter_patch.stop)
+        # any extraction through TarFile.extract would fail
+        extract_patch = patch.object(tarfile.TarFile, "_extract_member", side_effect=AssertionError("extract"))
+        extract_patch.start()
+        self.addCleanup(extract_patch.stop)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _extract(self, *members):
+        with tarfile.open(self.tar_path, "w") as tar:
+            for info, data in (_tar_member(*member) for member in members):
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+        utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+    def _reset_unpack_dir(self):
+        shutil.rmtree(self.unpack_dir)
+        self.unpack_dir.mkdir()
+
+    def _snapshot(self, directory):
+        """(type and mode, mtime, content or link target) of every entry under directory, links not followed"""
+        entries = {}
+        for root, dirs, files in os.walk(directory):
+            for entry in [root] + [os.path.join(root, name) for name in dirs + files]:
+                info = os.lstat(entry)
+                if stat.S_ISLNK(info.st_mode):
+                    content = os.readlink(entry)
+                elif stat.S_ISREG(info.st_mode):
+                    content = Path(entry).read_bytes()
+                else:
+                    content = None
+                entries[os.path.relpath(entry, directory)] = (info.st_mode, info.st_mtime, content)
+        return entries
+
+    def _links_outside(self):
+        """Names of the symlinks under unpack_dir that resolve outside it"""
+        real_unpack_dir = os.path.realpath(self.unpack_dir)
+        outside = []
+        for root, dirs, files in os.walk(self.unpack_dir):
+            for name in dirs + files:
+                path = os.path.join(root, name)
+                if os.path.islink(path) and not utils._is_within_directory(real_unpack_dir, os.path.realpath(path)):
+                    outside.append(os.path.relpath(path, self.unpack_dir))
+        return outside
+
+    def _assert_cases(self, cases):
+        """
+        cases maps a case name to (members, expected): an exception class the extraction must raise, or None
+        for a safe extraction. Either way nothing outside unpack_dir changes and no link there leads outside.
+        """
+        for case, (members, expected) in cases.items():
+            with self.subTest(case=case):
+                before = self._snapshot(self.outside_dir)
+                if expected is None:
+                    self._extract(*members)
+                else:
+                    with self.assertRaises(expected):
+                        self._extract(*members)
+                self.assertEqual(self._snapshot(self.outside_dir), before)
+                self.assertEqual(self._links_outside(), [])
+                self._reset_unpack_dir()
+
+    def test_extracts_files_directories_and_links(self):
+        self._extract(
+            ("dir", "pkg/", None, 0o755, 1111111111),
+            ("file", "pkg/a.txt", b"a"),
+            ("file", "pkg/lib/b.txt", b"b", 0o600, 1222222222),
+            ("hard", "pkg/lib/c.txt", "pkg/a.txt"),
+        )
+
+        pkg = self.unpack_dir / "pkg"
+        self.assertEqual((pkg / "a.txt").read_bytes(), b"a")
+        self.assertEqual((pkg / "lib" / "b.txt").read_bytes(), b"b")
+        self.assertEqual((pkg / "lib" / "c.txt").read_bytes(), b"a")
+        self.assertEqual((pkg / "lib" / "b.txt").stat().st_mtime, 1222222222)
+        self.assertEqual(pkg.stat().st_mtime, 1111111111)
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_extracts_links_that_stay_inside(self):
+        self._extract(
+            ("file", "./pkg/t.txt", b"t"),
+            ("sym", "./pkg/s", "t.txt"),
+            ("sym", "pkg/up", "../pkg/./t.txt"),
+            ("sym", "a", "b/t.txt"),
+            ("sym", "b", "pkg"),
+            ("hard", "pkg/h", "pkg/s"),
+            ("sym", "pkg/dir_link", "."),
+            ("file", "pkg/dir_link/via_link.txt", b"v"),
+        )
+
+        pkg = self.unpack_dir / "pkg"
+        self.assertEqual(os.readlink(pkg / "s"), "t.txt")
+        self.assertEqual(os.readlink(pkg / "up"), os.path.normpath("../pkg/t.txt"))
+        self.assertEqual((self.unpack_dir / "a").read_bytes(), b"t")
+        # a hardlink to an in-tree symlink becomes a copy of the file it points to
+        self.assertFalse((pkg / "h").is_symlink())
+        self.assertEqual((pkg / "h").read_bytes(), b"t")
+        self.assertEqual((pkg / "via_link.txt").read_bytes(), b"v")
+
+    @skipIf(platform.system().lower() == "windows", "Windows has no POSIX mode bits")
+    def test_limits_modes(self):
+        self._extract(
+            ("file", "run", b"#!", 0o6777),
+            ("file", "data", b"d", 0o444),
+            ("file", "sticky", b"s", 0o1666),
+            ("dir", "dir", None, 0o7777),
+        )
+
+        modes = {name: stat.S_IMODE(os.lstat(self.unpack_dir / name).st_mode) for name in ("run", "data", "sticky")}
+        self.assertEqual(modes, {"run": 0o755, "data": 0o644, "sticky": 0o644})
+        # directories keep the default mode, as with the data filter
+        (self.root / "reference").mkdir()
+        self.assertEqual(os.lstat(self.unpack_dir / "dir").st_mode, os.lstat(self.root / "reference").st_mode)
+
+    def test_rejects_members_outside_or_special(self):
+        self._assert_cases(
+            {
+                "absolute_name": ([("file", str(self.outside_dir / "x"))], tarfile.ExtractError),
+                "parent_name": ([("file", "../outside/x")], tarfile.ExtractError),
+                "dotdot_name": ([("file", "a/../../outside/x")], tarfile.ExtractError),
+                "fifo": ([("fifo", "p")], tarfile.ExtractError),
+                "char_device": ([("chr", "c")], tarfile.ExtractError),
+                "block_device": ([("blk", "b")], tarfile.ExtractError),
+                "hardlink_outside": ([("hard", "h", "../outside/secret")], tarfile.ExtractError),
+                "hardlink_absolute": ([("hard", "h", str(self.secret))], tarfile.ExtractError),
+                "hardlink_to_missing": ([("hard", "h", "missing")], tarfile.ExtractError),
+                "hardlink_to_directory": ([("dir", "d"), ("hard", "h", "d")], tarfile.ExtractError),
+                "hardlink_before_target": ([("hard", "h", "f"), ("file", "f")], tarfile.ExtractError),
+                "file_named_like_unpack_dir": ([("file", ".")], tarfile.ExtractError),
+                "file_over_directory": ([("dir", "d"), ("file", "d")], tarfile.ExtractError),
+            }
+        )
+
+    def test_rejects_names_outside_without_the_name_precheck(self):
+        for name in [str(self.outside_dir / "x"), "../outside/x", "a/../../outside/x"]:
+            with self.subTest(name=name):
+                info, data = _tar_member("file", name)
+                with tarfile.open(self.tar_path, "w") as tar:
+                    tar.addfile(info, io.BytesIO(data))
+
+                with tarfile.open(self.tar_path) as tar, self.assertRaises(tarfile.ExtractError):
+                    utils._extract_tar_members(tar, self.unpack_dir)
+
+                self.assertFalse(os.path.lexists(self.outside_dir / "x"))
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_rejects_member_whose_parent_leaves_and_comes_back(self):
+        # unpack/out -> outside and outside/back -> unpack: 'out/back' resolves inside, its parent does not
+        os.symlink(str(self.outside_dir), str(self.unpack_dir / "out"))
+        os.symlink(str(self.unpack_dir), str(self.outside_dir / "back"))
+        before = self._snapshot(self.outside_dir)
+
+        with self.assertRaises(tarfile.ExtractError):
+            self._extract(("file", "out/back"))
+
+        self.assertEqual(self._snapshot(self.outside_dir), before)
+
+    def test_hardlink_to_file_not_from_the_archive_is_rejected(self):
+        (self.unpack_dir / "existing").write_bytes(b"e")
+
+        with self.assertRaises(tarfile.ExtractError):
+            self._extract(("hard", "h", "existing"))
+
+    def test_name_that_leaves_and_comes_back_creates_nothing_outside(self):
+        # normalized lexically, as tarfile does since 3.12.15 (gh-155999)
+        self._assert_cases({"leave_and_return": ([("file", "a/../../unpack/new/f")], None)})
+        self.assertEqual(sorted(os.listdir(self.root)), ["outside", "test.tar", "unpack"])
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_rejects_links_outside(self):
+        self._assert_cases(
+            {
+                "symlink_outside": ([("sym", "link", "../outside")], tarfile.ExtractError),
+                "symlink_absolute": ([("sym", "link", str(self.outside_dir))], tarfile.ExtractError),
+                "write_through_link": (
+                    [("sym", "link", "../outside"), ("file", "link/f")],
+                    tarfile.ExtractError,
+                ),
+                "symlink_named_like_unpack_dir": ([("sym", ".", "sub")], tarfile.ExtractError),
+                "hardlink_named_like_unpack_dir": ([("file", "f"), ("hard", "./", "f")], tarfile.ExtractError),
+                "symlink_loop": ([("sym", "a", "b"), ("sym", "b", "a"), ("file", "a/x")], OSError),
+                # the link is created in the real directory of 's', the unpack dir, so '../q' leaves it
+                "symlink_under_link_to_unpack_dir": ([("sym", "s", "."), ("sym", "s/a", "../q")], tarfile.ExtractError),
+            }
+        )
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_bot_review_archives(self):
+        """Every archive from the review rounds of aws/aws-lambda-builders#991"""
+        hard = ("hard", "h")
+        self._assert_cases(
+            {
+                # round 1: a later member makes an accepted link resolve outside
+                "retarget_parent": ([("sym", "a", "b/x/../.."), ("sym", "b", ".")], None),
+                "retarget_chain": ([("sym", "d", "c/.."), ("sym", "c", "b/.."), ("sym", "b", ".")], None),
+                "retarget_dotdot": ([("sym", "l", "d/.."), ("sym", "d", ".")], None),
+                # round 2
+                "retarget": ([("sym", "a", "b/../outside"), ("sym", "b", ".")], None),
+                "retarget_nested": (
+                    [("sym", "a", "b/c/d/../../../outside"), ("sym", "b", "."), ("sym", "c", "."), ("sym", "d", ".")],
+                    None,
+                ),
+                "retarget_then_write": (
+                    [("sym", "a", "b/../outside"), ("sym", "b", "."), ("file", "a/pwned.txt")],
+                    None,
+                ),
+                # round 3: a later member stops the extraction
+                "retarget_then_fifo": (
+                    [("sym", "a", "b/../outside"), ("sym", "b", "."), ("fifo", "p")],
+                    tarfile.ExtractError,
+                ),
+                # round 4: hardlink to a symlink, repeated names
+                "hardlink_to_retargeted_link": (
+                    [("sym", "a", "b/../outside"), hard + ("a",), ("sym", "b", ".")],
+                    tarfile.ExtractError,
+                ),
+                "hardlink_to_dangling_link_elsewhere": (
+                    [("sym", "x/a", "../missing"), hard + ("x/a",)],
+                    tarfile.ExtractError,
+                ),
+                "repeated_names": (
+                    [
+                        ("sym", "a", "b/../outside"),
+                        ("sym", "a", "b/../outside"),
+                        ("sym", "c", "b/../outside"),
+                        ("sym", "b", "."),
+                    ],
+                    None,
+                ),
+                # round 5: directory metadata through a retargeted link
+                "directory_at_link": (
+                    [("sym", "a", "b/../outside"), ("dir", "a", None, 0o777), ("sym", "b", ".")],
+                    tarfile.ExtractError,
+                ),
+                "directory_under_link": (
+                    [
+                        ("file", "sub/d/f"),
+                        ("sym", "a", "sub"),
+                        ("dir", "a/d", None, 0o777),
+                        ("sym", "a", "b/../outside"),
+                        ("sym", "b", "."),
+                    ],
+                    None,
+                ),
+                # round 6: hardlink to a dangling in-tree symlink sets the mode and time of an outside file
+                "hardlink_to_deep_dangling_link": (
+                    [("sym", "x1/x2/x3/a", "../../../outside/secret"), ("hard", "h", "x1/x2/x3/a", 0o777)],
+                    tarfile.ExtractError,
+                ),
+                "hardlink_to_dangling_link": (
+                    [("sym", "x/a", "../outside/secret"), ("hard", "h", "x/a", 0o777)],
+                    tarfile.ExtractError,
+                ),
+                # round 7: hardlink target with '..' after a missing component
+                "hardlink_dotdot_after_missing": (
+                    [("sym", "x/a", "../outside/secret"), ("hard", "h", "y/../x/a", 0o777)],
+                    tarfile.ExtractError,
+                ),
+                # round 8: the recheck of PR #991 followed links in a member's parent path
+                "recheck_through_parent_link": (
+                    [
+                        ("file", "sub/f"),
+                        ("sym", "sub2", "sub"),
+                        ("sym", "sub2/../x", "sub"),
+                        ("file", "x/editor"),
+                        ("sym", "x", "y/../outside"),
+                        ("sym", "y", "."),
+                        ("sym", "sub2", "sub/missing"),
+                    ],
+                    None,
+                ),
+                # round 9: directory member over a regular file
+                "directory_over_file": (
+                    [("file", "a"), ("dir", "a", None, 0o777), ("sym", "a", "b/../outside"), ("sym", "b", ".")],
+                    tarfile.ExtractError,
+                ),
+                # open finding: hardlink names a symlink member spelled through another symlink
+                "hardlink_to_link_spelled_through_link": (
+                    [
+                        ("file", "sub/deeper/f"),
+                        ("sym", "sub2", "sub/deeper"),
+                        ("sym", "sub2/../x", "../outside/secret"),
+                        ("hard", "h", "x", 0o777),
+                    ],
+                    tarfile.ExtractError,
+                ),
+                "hardlink_to_link_spelled_through_link_2": (
+                    [
+                        ("file", "x/y/keep"),
+                        ("sym", "s", "x/y"),
+                        ("sym", "s/../q/a", "../outside/secret"),
+                        ("hard", "h", "q/a", 0o777),
+                    ],
+                    tarfile.ExtractError,
+                ),
+            }
+        )
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_retargeted_link_target_is_normalized(self):
+        self._extract(("sym", "a", "b/../outside"), ("sym", "b", "."))
+
+        self.assertEqual(os.readlink(self.unpack_dir / "a"), "outside")
+        self.assertFalse(os.path.lexists(self.unpack_dir / "outside"))
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_file_member_replaces_link_instead_of_writing_through_it(self):
+        (self.unpack_dir / "t.txt").write_bytes(b"t")
+        self._extract(("sym", "s", "t.txt"), ("file", "s", b"new"))
+
+        self.assertFalse((self.unpack_dir / "s").is_symlink())
+        self.assertEqual((self.unpack_dir / "s").read_bytes(), b"new")
+        self.assertEqual((self.unpack_dir / "t.txt").read_bytes(), b"t")
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_keeps_links_already_in_unpack_dir(self):
+        os.symlink(str(self.outside_dir), str(self.unpack_dir / "existing"))
+        before = self._snapshot(self.outside_dir)
+
+        with self.assertRaises(tarfile.ExtractError):
+            self._extract(("file", "f"), ("sym", "existing", "f"))
+        with self.assertRaises(tarfile.ExtractError):
+            self._extract(("file", "existing/f"))
+
+        self.assertEqual(os.readlink(self.unpack_dir / "existing"), str(self.outside_dir))
+        self.assertEqual(self._snapshot(self.outside_dir), before)
+
+    def test_symlink_falls_back_to_a_copy_when_symlinks_fail(self):
+        with patch("aws_lambda_builders.utils.os.symlink", side_effect=OSError("no symlink privilege")):
+            self._extract(("file", "t.txt", b"t"), ("sym", "s", "t.txt"))
+            # skipped, as tarfile does when it can neither create the link nor copy its target
+            self._extract(("sym", "missing_target", "missing"))
+
+        self.assertEqual((self.unpack_dir / "s").read_bytes(), b"t")
+        self.assertFalse(os.path.lexists(self.unpack_dir / "missing_target"))
+
+    def test_extracts_package_style_gzip_archives(self):
+        # what `npm pack` and setuptools sdists contain: a top directory, files, optional directory entries
+        archives = {
+            "npm": [("file", "package/package.json", b"{}"), ("file", "package/lib/index.js", b"//", 0o755)],
+            "sdist": [
+                ("dir", "pkg-1.0", None, 0o755),
+                ("file", "pkg-1.0/PKG-INFO", b"Metadata-Version: 2.1"),
+                ("dir", "pkg-1.0/pkg", None, 0o755),
+                ("file", "pkg-1.0/pkg/__init__.py", b""),
+            ],
+        }
+        for case, members in archives.items():
+            with self.subTest(case=case):
+                gz_path = str(self.root / f"{case}.tar.gz")
+                with tarfile.open(gz_path, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+                    for info, data in (_tar_member(*member) for member in members):
+                        tar.addfile(info, io.BytesIO(data) if data is not None else None)
+
+                utils.extract_tarfile(gz_path, self.unpack_dir)
+
+                for member in members:
+                    path = self.unpack_dir / member[1]
+                    self.assertEqual(path.is_dir(), member[0] == "dir")
+                    if member[0] == "file":
+                        self.assertEqual(path.read_bytes(), member[2])
+                self._reset_unpack_dir()
+
+
+class TestUseTarDataFilter(TestCase):
+    def test_native_filter_from_python_3_14(self):
+        cases = [
+            ((3, 10, 11), False),
+            ((3, 10, 22), False),
+            ((3, 13, 16), False),
+            ((3, 14, 0), True),
+            ((3, 15, 1), True),
+        ]
+        for version, expected in cases:
+            with self.subTest(version=version), patch.object(utils.sys, "version_info", version):
+                self.assertEqual(utils._use_tar_data_filter(), expected)
+
+    def test_extract_tarfile_picks_the_extraction_by_the_gate(self):
+        with tempfile.TemporaryDirectory() as root:
+            tar_path = os.path.join(root, "test.tar")
+            with tarfile.open(tar_path, "w") as tar:
+                info, data = _tar_member("file", "a.txt")
+                tar.addfile(info, io.BytesIO(data))
+            unpack_dir = os.path.join(root, "unpack")
+            for native in (True, False):
+                with (
+                    self.subTest(native=native),
+                    patch.object(utils, "_use_tar_data_filter", return_value=native),
+                    patch.object(utils, "_extract_tar_members") as own,
+                    patch.object(tarfile.TarFile, "extractall") as extractall,
+                ):
+                    utils.extract_tarfile(tar_path, unpack_dir)
+
+                    if native:
+                        extractall.assert_called_once_with(unpack_dir, filter="data")
+                        own.assert_not_called()
+                    else:
+                        own.assert_called_once()
+                        extractall.assert_not_called()
+
+
+@skipIf(os.name != "posix", "the port is used on POSIX only")
+class TestRealpathAllowMissing(TestCase):
+    """The port of realpath(strict=ALLOW_MISSING) used on Pythons that do not have it"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.temp_dir.name)
+        os.makedirs(os.path.join(self.root, "dir"))
+        Path(self.root, "file").write_text("")
+        patcher = patch.object(utils.os.path, "ALLOW_MISSING", None, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_resolves_links_and_missing_components(self):
+        os.symlink("dir", os.path.join(self.root, "link"))
+        os.symlink("missing/../file", os.path.join(self.root, "dangling"))
+        cases = {
+            "link/x": "dir/x",
+            "link/../file": "file",
+            "missing/../dir": "dir",
+            "dangling": "file",
+            "./dir//x/": "dir/x",
+            "link/../link/x": "dir/x",
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(
+                    utils._realpath_allow_missing(os.path.join(self.root, path)), os.path.join(self.root, expected)
+                )
+
+    def test_resolves_relative_path_from_working_directory(self):
+        with patch("aws_lambda_builders.utils.os.getcwd", return_value=self.root):
+            self.assertEqual(utils._realpath_allow_missing("dir/x"), os.path.join(self.root, "dir", "x"))
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_raises_on_errors_other_than_missing(self):
+        os.symlink("loop2", os.path.join(self.root, "loop1"))
+        os.symlink("loop1", os.path.join(self.root, "loop2"))
+        for path in ("file/x", "loop1/x"):
+            with self.subTest(path=path):
+                with self.assertRaises(OSError):
+                    utils._realpath_allow_missing(os.path.join(self.root, path))
 
 
 class TestWhich(TestCase):
