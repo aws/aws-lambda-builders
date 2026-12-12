@@ -3,6 +3,7 @@ Common utilities for the library
 """
 
 import codecs
+import errno
 import locale
 import logging
 import os
@@ -279,138 +280,245 @@ def extract_tarfile(tarfile_path: Union[str, os.PathLike], unpack_dir: Union[str
             if not _is_within_directory(unpack_dir, member_path):
                 raise tarfile.ExtractError("Attempted Path Traversal in Tar File")
 
-        if _has_tar_data_filter():
+        if _use_tar_data_filter():
             tar.extractall(unpack_dir, filter="data")
         else:
-            # Python < 3.10.12 / 3.11.4 has no extraction filters. extractall consumes this generator
-            # lazily, so each member is checked against what earlier members already put on disk.
-            # A later member can change how an earlier, accepted link resolves (a -> b/../x, then b -> .),
-            # so check every link the extraction created again afterwards, also when a later member stops
-            # the extraction.
-            existing_links = _symlinks_under(unpack_dir)
+            _extract_tar_members(tar, unpack_dir)
+
+
+def _use_tar_data_filter() -> bool:
+    """
+    True on Python 3.14+, where extract_tarfile uses tarfile's own data filter. Earlier versions use
+    _extract_tar_members: 3.10.0-3.10.11 and 3.11.0-3.11.3 have no extraction filters, and the patch releases
+    of 3.10-3.13 that have one differ in how it handles links, so the result would depend on the patch release.
+    """
+    return sys.version_info >= (3, 14)
+
+
+def _realpath_allow_missing(path: str) -> str:
+    """
+    os.path.realpath(path, strict=os.path.ALLOW_MISSING): resolves every symlink in path and takes missing
+    components as plain names, but raises any other OSError (a symlink loop, a file used as a directory, a path
+    that is too long), where realpath(strict=False) stops resolving and goes on by the text of the path.
+    """
+    allow_missing = getattr(os.path, "ALLOW_MISSING", None)
+    if allow_missing is not None:
+        return os.path.realpath(path, strict=allow_missing)
+    if os.name != "posix":
+        # shortcut: ntpath.realpath has no strict="allow_missing" before 3.10.18 / 3.11.13, so Windows uses
+        # realpath(strict=False) there; drop this branch when those Pythons are no longer supported
+        return os.path.realpath(path)
+
+    seen: Dict[str, Optional[str]] = {}
+
+    def join_real(path: str, rest: str) -> str:
+        # CPython 3.12.14 posixpath._joinrealpath with strict=ALLOW_MISSING, for an absolute str path
+        if rest.startswith("/"):
+            path, rest = "/", rest[1:]
+        for name in rest.split("/"):
+            if not name or name == ".":
+                continue
+            if name == "..":
+                path = os.path.dirname(path)
+                continue
+            new_path = os.path.join(path, name)
             try:
-                tar.extractall(unpack_dir, members=_checked_tar_members(tar, unpack_dir))
-            except BaseException:
-                _remove_links_outside(unpack_dir, existing_links, raise_error=False)
-                raise
-            _remove_links_outside(unpack_dir, existing_links)
+                is_link = stat.S_ISLNK(os.lstat(new_path).st_mode)
+            except FileNotFoundError:
+                is_link = False
+            if not is_link:
+                path = new_path
+                continue
+            if new_path in seen:
+                resolved = seen[new_path]
+                if resolved is None:
+                    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), new_path)
+                path = resolved
+                continue
+            seen[new_path] = None
+            path = join_real(path, os.readlink(new_path))
+            seen[new_path] = path
+        return path
+
+    path = os.fspath(path)
+    # not os.path.abspath: it would drop 'link/..' by text before the link is resolved
+    return join_real("/", path if os.path.isabs(path) else os.path.join(os.getcwd(), path))
 
 
-def _has_tar_data_filter() -> bool:
-    """True if tarfile supports extraction filters (Python 3.10.12+, 3.11.4+, 3.12+)"""
-    import tarfile
-
-    return hasattr(tarfile, "data_filter")
+def _is_absolute_tar_path(name: str) -> bool:
+    return name.startswith(("/", os.sep)) or os.path.isabs(name) or bool(os.path.splitdrive(name)[0])
 
 
-def _symlinks_under(directory: Union[str, os.PathLike]) -> Dict[str, Tuple[int, int, str]]:
+def _filtered_tar_member(member, dest: str) -> Tuple[str, Optional[int], Optional[str]]:
     """
-    Maps the path of each symlink physically under directory (symlinked directories are not followed)
-    to its (st_dev, st_ino, target), so a link replaced at the same path is told apart from the original
-    even when the file system reuses the inode number.
-    """
-    links = {}
-    for root, dirs, files in os.walk(directory):
-        for entry in dirs + files:
-            path = os.path.join(root, entry)
-            info = os.lstat(path)
-            if stat.S_ISLNK(info.st_mode):
-                links[path] = (info.st_dev, info.st_ino, os.readlink(path))
-    return links
-
-
-def _remove_links_outside(
-    unpack_dir: Union[str, os.PathLike], existing_links: Dict[str, Tuple[int, int, str]], raise_error: bool = True
-) -> None:
-    """
-    Removes each symlink under unpack_dir that is not in existing_links (the links there before extraction)
-    and resolves outside unpack_dir, then, if raise_error, raises tarfile.ExtractError naming them.
-    Walks the directory itself rather than member names, so no name spelling can reach outside it.
-    Used only when tarfile.data_filter is not available.
+    The checks of tarfile.data_filter (CPython 3.12.14 _get_filtered_attrs, plus the later name normalization,
+    gh-155999, link-name and drive checks, gh-160097, gh-161323), for _extract_tar_members.
+    dest is the real unpack directory.
+    Returns the member's name, the mode to give it (None: keep the default) and its normalized link target.
     """
     import tarfile
 
-    real_unpack_dir = os.path.realpath(unpack_dir)
-    outside = []
-    for path, identity in _symlinks_under(unpack_dir).items():
-        if existing_links.get(path) == identity:
-            continue
-        try:
-            inside = os.path.commonpath([real_unpack_dir, os.path.realpath(path)]) == real_unpack_dir
-        except ValueError:
-            # different drives (Windows)
-            inside = False
-        if not inside:
-            outside.append(path)
+    name = member.name
+    if ".." in name.replace(os.sep, "/").split("/"):
+        # the member goes where its name points lexically, as with tarfile 3.12.15+ (gh-155999)
+        name = os.path.normpath(name)
+    if _is_absolute_tar_path(name):
+        raise tarfile.ExtractError(f"Tar member {member.name!r} has an absolute path")
+    if not _is_within_directory(dest, _realpath_allow_missing(os.path.join(dest, name))):
+        raise tarfile.ExtractError(f"Tar member {member.name!r} would be extracted outside {dest}")
+    is_link = member.issym() or member.islnk()
+    if is_link and os.path.normpath(name) == os.curdir:
+        raise tarfile.ExtractError(f"Tar link member {member.name!r} would replace {dest}")
 
-    for path in outside:
-        os.unlink(path)
-    if outside and raise_error:
-        names = ", ".join(sorted(os.path.relpath(path, unpack_dir) for path in outside))
-        raise tarfile.ExtractError(f"Tar members link outside {unpack_dir}: {names}")
+    if member.isreg() or member.islnk():
+        # no setuid, setgid or sticky bit, no group/other write, executable only if executable by the owner
+        mode: Optional[int] = member.mode & 0o755
+        if not mode & 0o100:
+            mode &= ~0o111
+        mode |= 0o600
+    elif member.isdir() or member.issym():
+        mode = None
+    else:
+        raise tarfile.ExtractError(f"Tar member {member.name!r} is a device, FIFO or other special file")
+
+    linkname = None
+    if is_link:
+        linkname = os.path.normpath(member.linkname)
+        if _is_absolute_tar_path(linkname):
+            raise tarfile.ExtractError(f"Tar member {member.name!r} links to absolute path {member.linkname!r}")
+        # symlink targets are relative to the link's directory, hardlink targets to the archive root
+        link_dir = os.path.dirname(name.rstrip("/" + os.sep)) if member.issym() else ""
+        if not _is_within_directory(dest, _realpath_allow_missing(os.path.join(dest, link_dir, linkname))):
+            raise tarfile.ExtractError(f"Tar member {member.name!r} links outside {dest}: {member.linkname!r}")
+    return name, mode, linkname
 
 
-def _passes_through_symlink(unpack_dir: Union[str, os.PathLike], name: str) -> bool:
-    """True if name, or any of its leading components, is currently a symlink under unpack_dir"""
-    path = str(unpack_dir)
-    for part in Path(name).parts:
-        path = os.path.join(path, part)
-        if os.path.islink(path):
-            return True
-    return False
-
-
-def _checked_tar_members(tar, unpack_dir: Union[str, os.PathLike]):
+def _extract_tar_members(tar, unpack_dir: Union[str, os.PathLike]) -> None:
     """
-    Yields the members of an open tarfile, raising tarfile.ExtractError for any member that would
-    be written, or would link, outside unpack_dir, and for device and FIFO members.
-    Used only when tarfile.data_filter is not available.
+    Extracts the members of an open tarfile into unpack_dir, in archive order, with the checks of
+    tarfile.data_filter, on Python versions before 3.14 (see _use_tar_data_filter). It writes each member itself
+    rather than calling TarFile.extract, whose hardlink fallback and mode/time handling follow links:
+    - a member is created under the real path of its parent directory, which must be inside unpack_dir
+    - an existing file or link at that path is removed first, never written through; a directory is never replaced
+    - a hardlink becomes a copy of a regular file extracted before it from this archive
+    - modes and times are set on the new file's descriptor or on a real directory, never through a link
     """
-    import tarfile
-
-    real_unpack_dir = os.path.realpath(unpack_dir)
-
-    def _resolves_inside(path: str) -> bool:
-        real_path = os.path.realpath(path)
-        try:
-            return os.path.commonpath([real_unpack_dir, real_path]) == real_unpack_dir
-        except ValueError:
-            # different drives (Windows)
-            return False
+    dest = _realpath_allow_missing(os.fspath(unpack_dir))
+    os.makedirs(dest, exist_ok=True)
+    written: Set[Tuple[int, int]] = set()  # (st_dev, st_ino) of the regular files extracted from this archive
+    directories: List[Tuple[str, int]] = []  # times are set last, as extractall does, once their files are in
 
     for member in tar:
-        name = member.name
-        if name.startswith(("/", "\\")) or os.path.isabs(name):
-            raise tarfile.ExtractError(f"Tar member {name!r} has an absolute path")
-        if not _resolves_inside(os.path.join(real_unpack_dir, name)):
-            raise tarfile.ExtractError(f"Tar member {name!r} would be extracted outside {unpack_dir}")
-        if member.isdev():
-            raise tarfile.ExtractError(f"Tar member {name!r} is a device or FIFO")
-        if member.isdir():
-            # extractall sets directory modes and times in a final pass, following symlinks, so a later
-            # member could retarget the link before that pass and the change would land outside unpack_dir.
-            # A regular file at the path can be replaced by such a link too; a real directory cannot.
-            dir_path = os.path.join(unpack_dir, name)
-            if _passes_through_symlink(unpack_dir, name):
-                raise tarfile.ExtractError(f"Tar directory member {name!r} is, or is under, a symlink")
-            if os.path.lexists(dir_path) and not os.path.isdir(dir_path):
-                raise tarfile.ExtractError(f"Tar directory member {name!r} would replace a file")
-        if member.issym() or member.islnk():
-            link = member.linkname
-            if link.startswith(("/", "\\")) or os.path.isabs(link):
-                raise tarfile.ExtractError(f"Tar member {name!r} links to absolute path {link!r}")
-            # symlink targets are relative to the link's own directory, hardlink targets to the archive root
-            link_base = os.path.join(real_unpack_dir, os.path.dirname(name)) if member.issym() else real_unpack_dir
-            if not _resolves_inside(os.path.join(link_base, link)):
-                raise tarfile.ExtractError(f"Tar member {name!r} links outside {unpack_dir}: {link!r}")
-            if member.islnk() and (
-                _passes_through_symlink(unpack_dir, link) or _passes_through_symlink(unpack_dir, os.path.normpath(link))
-            ):
-                # for a dangling symlink, tarfile copies it to the hardlink's path, where its relative target
-                # is read from another directory, and then sets the member's mode and mtime through it.
-                # tarfile looks up the member to copy by the normalized name, so check that one as well.
-                raise tarfile.ExtractError(f"Tar hardlink {name!r} targets, or goes through, a symlink: {link!r}")
-        yield member
+        directory = _extract_tar_member(tar, member, dest, written)
+        if directory:
+            directories.append((directory, member.mtime))
+
+    for path, mtime in reversed(directories):
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            if os.utime in os.supports_follow_symlinks:
+                os.utime(path, (mtime, mtime), follow_symlinks=False)
+            else:
+                os.utime(path, (mtime, mtime))
+
+
+def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -> Optional[str]:
+    """Extracts one member for _extract_tar_members; returns the path of a real directory whose time to set"""
+    import tarfile
+
+    name, mode, linkname = _filtered_tar_member(member, dest)
+    name = name.rstrip("/" + os.sep)
+    parent = _realpath_allow_missing(os.path.join(dest, os.path.dirname(name)))
+    if not _is_within_directory(dest, parent):
+        raise tarfile.ExtractError(f"Tar member {member.name!r} would be extracted outside {dest}")
+    base = os.path.basename(name)
+
+    if member.isdir():
+        path = parent if base in ("", os.curdir) else os.path.join(parent, base)
+        if not os.path.isdir(path):
+            if os.path.lexists(path):
+                raise tarfile.ExtractError(f"Tar directory member {member.name!r} would replace a file")
+            os.makedirs(path)
+        return None if path == dest or os.path.islink(path) else path
+
+    if base in ("", os.curdir):
+        raise tarfile.ExtractError(f"Tar member {member.name!r} names a directory")
+    path = os.path.join(parent, base)
+    os.makedirs(parent, exist_ok=True)
+    _remove_tar_member_path(path, member, written)
+
+    if member.issym():
+        try:
+            os.symlink(linkname, path)
+            return None
+        except OSError as ex:
+            # e.g. Windows without the symlink privilege: copy the target, as tarfile does, if it is a file
+            # extracted from this archive; otherwise skip the member, as tarfile does
+            data = _open_extracted_file(os.path.join(parent, linkname), written)
+            if data is None:
+                LOG.debug("Skipping tar member %r: cannot create the symlink (%s)", member.name, ex)
+                return None
+            mode = stat.S_IMODE(os.fstat(data.fileno()).st_mode)
+    elif member.islnk():
+        data = _open_extracted_file(os.path.join(dest, linkname), written)
+        if data is None:
+            raise tarfile.ExtractError(
+                f"Tar hardlink {member.name!r} does not link to a file extracted before it: {member.linkname!r}"
+            )
+    else:
+        data = tar.extractfile(member)
+    with data:
+        written.add(_write_tar_file(path, data, mode, member.mtime))
+    return None
+
+
+def _open_extracted_file(path: str, written: Set[Tuple[int, int]]):
+    """
+    Opens the regular file path resolves to if it was extracted from this archive (its identity is in written);
+    otherwise returns None.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(_realpath_allow_missing(path), flags)
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) not in written:
+        os.close(fd)
+        return None
+    return open(fd, "rb")
+
+
+def _remove_tar_member_path(path: str, member, written: Set[Tuple[int, int]]) -> None:
+    """Removes the file or link at path, without following it, so a member can be created there"""
+    import tarfile
+
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        raise tarfile.ExtractError(f"Tar member {member.name!r} would replace a directory")
+    written.discard((info.st_dev, info.st_ino))
+    os.unlink(path)
+
+
+def _write_tar_file(path: str, data, mode: int, mtime: int) -> Tuple[int, int]:
+    """Creates the file path, which must not exist, with data's bytes, mode and mtime; returns (st_dev, st_ino)"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    with open(fd, "wb") as out:
+        shutil.copyfileobj(data, out)
+        out.flush()
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        else:
+            os.chmod(path, mode)
+        if os.utime in os.supports_fd:
+            os.utime(fd, (mtime, mtime))
+        info = os.fstat(fd)
+    if os.utime not in os.supports_fd:
+        os.utime(path, (mtime, mtime))
+    return info.st_dev, info.st_ino
 
 
 def _locale_encoding() -> str:

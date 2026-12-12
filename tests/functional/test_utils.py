@@ -6,7 +6,7 @@ import shutil
 import platform
 from tarfile import ExtractError
 
-from unittest import TestCase, skipIf, skipUnless
+from unittest import TestCase, skipIf
 
 from aws_lambda_builders.utils import copytree, get_goarch, extract_tarfile
 from tests.testing_utils import read_link_without_junction_prefix
@@ -138,8 +138,9 @@ class TestExtractTarFile(TestCase):
         )
 
 
-@skipUnless(hasattr(tarfile, "data_filter"), "tarfile.data_filter needs Python 3.10.12+, 3.11.4+ or 3.12+")
 class TestExtractTarFileDataFilter(TestCase):
+    # Python 3.14+ uses tarfile's data filter, which raises FilterError; earlier versions raise ExtractError
+
     def setUp(self):
         self.parent = tempfile.mkdtemp()
         self.unpack_dir = os.path.join(self.parent, "unpack")
@@ -171,7 +172,7 @@ class TestExtractTarFileDataFilter(TestCase):
     def test_rejects_file_written_through_symlink_outside_unpack_dir(self):
         self._write_tar([self._symlink("link", self.outside_dir), self._file("link/file.txt", b"x")])
 
-        with self.assertRaises(tarfile.FilterError):
+        with self.assertRaises(tarfile.TarError):
             extract_tarfile(self.tar_path, self.unpack_dir)
 
         self.assertEqual(os.listdir(self.outside_dir), [])
@@ -179,7 +180,7 @@ class TestExtractTarFileDataFilter(TestCase):
     def test_rejects_relative_symlink_pointing_outside_unpack_dir(self):
         self._write_tar([self._symlink("link", "../outside")])
 
-        with self.assertRaises(tarfile.FilterError):
+        with self.assertRaises(tarfile.TarError):
             extract_tarfile(self.tar_path, self.unpack_dir)
 
     @skipIf(platform.system().lower() == "windows", "Windows has no executable mode bit")
