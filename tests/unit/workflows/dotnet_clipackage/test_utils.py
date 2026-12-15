@@ -80,6 +80,73 @@ class TestDotnetCliPackageWorkflow(TestCase):
             self.assertEqual(os.listdir(output_dir), [])
             self.assertFalse(os.path.exists(path_to_zip_file))
 
+    @skipIf(platform.system().lower() == "windows", "Creating symlinks requires extra privileges on Windows")
+    def test_unzip_does_not_extract_through_existing_link_to_sibling_folder(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            sibling_dir = os.path.join(temp_dir, "sibling")
+            os.makedirs(output_dir)
+            os.makedirs(sibling_dir)
+            os.symlink(sibling_dir, os.path.join(output_dir, "lib"))
+            with ZipFile(path_to_zip_file, "w") as myzip:
+                myzip.writestr("lib/file.txt", "Hello World!")
+
+            with self.assertRaisesRegex(ValueError, "outside the output directory"):
+                OSUtils().unzip(path_to_zip_file, output_dir)
+
+            self.assertEqual(os.listdir(sibling_dir), [])
+
+    @skipIf(platform.system().lower() == "windows", "Creating symlinks requires extra privileges on Windows")
+    def test_unzip_does_not_extract_onto_existing_link_to_sibling_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            sibling_file = os.path.join(temp_dir, "sibling.txt")
+            os.makedirs(output_dir)
+            with open(sibling_file, "w") as handle:
+                handle.write("original")
+            os.symlink(sibling_file, os.path.join(output_dir, "file.txt"))
+            with ZipFile(path_to_zip_file, "w") as myzip:
+                myzip.writestr("file.txt", "Hello World!")
+
+            with self.assertRaisesRegex(ValueError, "outside the output directory"):
+                OSUtils().unzip(path_to_zip_file, output_dir)
+
+            with open(sibling_file) as handle:
+                self.assertEqual(handle.read(), "original")
+
+    @skipIf(platform.system().lower() == "windows", "Creating symlinks requires extra privileges on Windows")
+    def test_unzip_extracts_through_existing_link_to_inner_folder(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            os.makedirs(os.path.join(output_dir, "real"))
+            os.symlink("real", os.path.join(output_dir, "lib"))
+            with ZipFile(path_to_zip_file, "w") as myzip:
+                myzip.writestr("lib/file.txt", "Hello World!")
+
+            OSUtils().unzip(path_to_zip_file, output_dir)
+
+            self.assertTrue(os.path.isfile(os.path.join(output_dir, "real", "file.txt")))
+
+    @skipIf(platform.system().lower() == "windows", "Creating symlinks requires extra privileges on Windows")
+    def test_unzip_does_not_extract_through_link_to_folder_sharing_output_dir_prefix(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path_to_zip_file = os.path.join(temp_dir, "myZip.zip")
+            output_dir = os.path.join(temp_dir, "out")
+            prefixed_dir = os.path.join(temp_dir, "out2")
+            os.makedirs(output_dir)
+            os.makedirs(prefixed_dir)
+            os.symlink(prefixed_dir, os.path.join(output_dir, "lib"))
+            with ZipFile(path_to_zip_file, "w") as myzip:
+                myzip.writestr("lib/file.txt", "Hello World!")
+
+            with self.assertRaisesRegex(ValueError, "outside the output directory"):
+                OSUtils().unzip(path_to_zip_file, output_dir)
+
+            self.assertEqual(os.listdir(prefixed_dir), [])
+
     def test_unzip_places_entries_under_output_dir(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path_to_zip_file = os.path.join(temp_dir, "myZip.zip")

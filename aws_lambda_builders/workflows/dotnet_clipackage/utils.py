@@ -90,7 +90,7 @@ class OSUtils(object):
         Raises
         ------
         ValueError
-            If the entry is a symlink
+            If the entry is a symlink, or it resolves to a location outside of output_dir
         """
 
         # The archive is created by `dotnet lambda package`, which stores the content of linked files as regular
@@ -101,8 +101,37 @@ class OSUtils(object):
                 "Replace the symlink in your project with the file it points to and rebuild."
             )
 
-        # zipfile builds the path of a regular entry under output_dir
+        # output_dir can already contain links, so check where the entry resolves to before extracting it
+        output_dir_real = os.path.realpath(output_dir)
+        member_path = self._member_path(output_dir, file_info.filename)
+        for path in (os.path.dirname(member_path), member_path):
+            if not self._is_within_directory(output_dir_real, os.path.realpath(path)):
+                raise ValueError(
+                    f"Failed to extract '{file_info.filename}' from the zip file. "
+                    "The entry resolves to a location outside the output directory."
+                )
+
         return zip_ref.extract(file_info, output_dir)
+
+    @staticmethod
+    def _member_path(output_dir, filename):
+        """
+        Return the path zipfile extracts a regular entry to: separators are normalized, and the drive,
+        empty, '.' and '..' parts of the name are dropped (see ZipFile._extract_member).
+        """
+        arcname = filename.replace("/", os.path.sep)
+        if os.path.altsep:
+            arcname = arcname.replace(os.path.altsep, os.path.sep)
+        arcname = os.path.splitdrive(arcname)[1]
+        parts = [part for part in arcname.split(os.path.sep) if part not in ("", os.path.curdir, os.path.pardir)]
+        return os.path.join(output_dir, *parts)
+
+    @staticmethod
+    def _is_within_directory(directory, path):
+        """
+        Check whether path is directory itself or located inside of it. Both paths are expected to be resolved.
+        """
+        return path == directory or path.startswith(directory.rstrip(os.path.sep) + os.path.sep)
 
     def _override_permissions(self, path, permission):
         """
