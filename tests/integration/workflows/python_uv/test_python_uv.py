@@ -770,7 +770,7 @@ class TestPythonUvWorkflow(TestCase):
     @skipIf(which("uv") is None, "uv not available")
     def test_workflow_shows_uv_warnings(self):
         with tempfile.TemporaryDirectory() as source_dir:
-            # uv warns about an unknown [tool.uv] key and carries on; the build must show that warning
+            # uv warns about an unknown [tool.uv] key; the build must show that warning
             pathlib.Path(source_dir, "pyproject.toml").write_text(
                 '[project]\nname = "warnapp"\nversion = "0.1.0"\nrequires-python = ">=3.9"\n'
                 'dependencies = ["six==1.16.0"]\n\n[tool.uv]\nbogus-key = true\n'

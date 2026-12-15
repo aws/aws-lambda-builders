@@ -277,16 +277,19 @@ to both steps; `[tool.uv.pip]` settings (`no-build`, `no-binary`, `only-binary`)
 environment variables apply to every uv call, except `UV_COMPILE_BYTECODE` (see Bytecode). The workflow's own flags always win: the target platform and
 Python version come from the function's architecture and runtime, default groups are excluded, and nothing
 is installed editable. In a uv workspace only the workspace root's `pyproject.toml` settings are used; a
-member's `[tool.uv]` and `[tool.uv.pip]` tables are ignored. An unknown key in either table makes uv ignore
-every setting in that file. The build log shows uv's warning about it (the workflow logs every `warning:`
-that uv prints, once per build), so check the key names against uv's settings reference.
+member's `[tool.uv]` and `[tool.uv.pip]` tables are ignored. uv warns about an unknown key in either table,
+and what it ignores depends on the uv version: uv 0.11.23 ignores every setting in that file, while uv 0.13.15
+ignores only the unknown key and applies the other settings. The build log shows uv's warning about it (the
+workflow logs every `warning:` that uv prints, once per build), so check the key names against uv's settings
+reference.
 
 ### uv warnings
 
 Every `warning:` block uv prints is logged at WARNING, once per build. Some are harmless, such as
 "Failed to hardlink files; falling back to full copy" when the cache and the target are on
 different file systems. The one to act on is an unknown key in `[tool.uv]` (or `[tool.uv.pip]`):
-uv then ignores every setting in that file.
+depending on the uv version, uv ignores either every setting in that file or only that key (see Settings from
+pyproject.toml).
 
 ### Caching
 
