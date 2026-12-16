@@ -643,6 +643,15 @@ class TestSDistMetadataFetcher(TestCase):
                 ("foo", "2024.1.15"),
             )
 
+    def test_parse_pyproject_name_version_without_packaging(self):
+        # packaging is not a declared dependency, so the import can fail.
+        # The version then comes back as written instead of raising.
+        with mock.patch.dict(sys.modules, {"packaging.version": None}):
+            self.assertEqual(
+                _parse_pyproject_name_version('[project]\nname = "foo"\nversion = "2024.01.15"\n'),
+                ("foo", "2024.01.15"),
+            )
+
     def test_parse_pyproject_name_version_malformed_toml_returns_none(self):
         # On 3.11+, a real TOML parser is available: a malformed file must
         # yield (None, None) rather than best-effort values from the fallback.

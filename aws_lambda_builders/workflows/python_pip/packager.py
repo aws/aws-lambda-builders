@@ -40,10 +40,11 @@ def _canonicalize_version(version):
     version is not valid PEP 440, in which case the package is treated as
     unrecoverable.
 
-    The ``packaging`` import is local and degradable: this is a rare fallback
-    path, and importing it at module scope would make it a hard import-time
-    requirement for the entire python_pip workflow (PLC0415 is already in the
-    ruff ignore list, so a function-local import is idiomatic here).
+    The ``packaging`` import is local and optional: it is deliberately not a
+    declared dependency of this package (adding one would also affect SAM
+    CLI), so when it is not installed the version is returned as written
+    rather than failing the whole python_pip workflow. PLC0415 is already in
+    the ruff ignore list, so a function-local import is idiomatic here.
     """
     try:
         from packaging.version import InvalidVersion, Version
