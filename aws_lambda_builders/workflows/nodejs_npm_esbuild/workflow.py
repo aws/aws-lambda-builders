@@ -107,6 +107,19 @@ class NodejsNpmEsbuildWorkflow(BaseWorkflow):
 
                 is_building_in_source = False
                 self.build_dir = self._select_build_dir(build_in_source=False)
+                # The actions above were built for an in-source build, so they have no copy;
+                # add the source (and an external manifest) now that the build runs elsewhere.
+                self.actions.append(
+                    CopySourceAction(
+                        source_dir=self.source_dir, dest_dir=self.build_dir, excludes=self.EXCLUDED_FILES
+                    )
+                )
+                if is_external_manifest:
+                    self.actions.append(
+                        CopySourceAction(
+                            source_dir=self.manifest_dir, dest_dir=self.build_dir, excludes=self.EXCLUDED_FILES
+                        )
+                    )
 
             self.actions.append(
                 NodejsNpmWorkflow.get_install_action(

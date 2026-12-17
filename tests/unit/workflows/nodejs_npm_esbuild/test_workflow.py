@@ -495,6 +495,24 @@ class TestNodejsNpmEsbuildWorkflow(TestCase):
             experimental_flags=["experimentalNodejsMonorepo"],
         )
 
+    @patch("aws_lambda_builders.workflows.nodejs_npm.workflow.NodejsNpmWorkflow.can_use_install_links")
+    @patch("aws_lambda_builders.workflows.nodejs_npm.workflow.NodejsNpmWorkflow.get_install_action")
+    def test_workflow_revert_build_in_source_copies_source(self, install_action_mock, install_links_mock):
+        install_links_mock.return_value = False
+
+        workflow = NodejsNpmEsbuildWorkflow(
+            source_dir="source",
+            artifacts_dir="artifacts",
+            scratch_dir="scratch_dir",
+            manifest_path="source/manifest",
+            osutils=self.osutils,
+            build_in_source=True,
+        )
+
+        self.assertIsInstance(workflow.actions[0], CopySourceAction)
+        self.assertEqual(workflow.actions[0].source_dir, "source")
+        self.assertEqual(workflow.actions[0].dest_dir, "scratch_dir")
+
     @parameterized.expand(
         [
             (True, "source"),
