@@ -72,6 +72,9 @@ class GoModulesBuilder(object):
 
         if p.returncode != 0:
             LOG.debug(err.decode("utf8").strip())
+            if not self.handler:
+                # Without a handler there is no sub-directory to retry in, so report the real go build error
+                raise BuilderError(message=err.decode("utf8").strip())
             LOG.debug("Go files not found. Attempting to build for Go files in a different directory")
             process, p_out, p_err = self._attempt_to_build_from_handler(cmd, source_dir_path, env)
             if process.returncode != 0:

@@ -2,6 +2,7 @@
 Go Modules Workflow
 """
 
+from aws_lambda_builders.exceptions import WorkflowFailedError
 from aws_lambda_builders.workflow import BaseWorkflow, BuildDirectory, BuildInSourceSupport, Capability
 
 from .actions import GoModulesBuildAction
@@ -31,6 +32,13 @@ class GoModulesWorkflow(BaseWorkflow):
         options = kwargs.get("options") or {}
         handler = options.get("artifact_executable_name", None)
         trim_go_path = options.get("trim_go_path", False)
+
+        if runtime != "provided" and not handler:
+            raise WorkflowFailedError(
+                workflow_name=self.NAME,
+                action_name="Validation",
+                reason="artifact_executable_name option is required for runtime {}".format(runtime),
+            )
 
         # For provided runtimes, the binary must be named "bootstrap"
         output_path = (
