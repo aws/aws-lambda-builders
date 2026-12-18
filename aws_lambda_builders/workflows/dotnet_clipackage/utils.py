@@ -8,7 +8,7 @@ import platform
 import subprocess
 import zipfile
 
-from aws_lambda_builders.utils import decode, which
+from aws_lambda_builders.utils import which
 
 LOG = logging.getLogger(__name__)
 
@@ -48,15 +48,10 @@ class OSUtils(object):
             # For each item in the zip file, extract the file and set permissions if available
             for file_info in zip_ref.infolist():
                 extracted_path = self._extract(file_info, output_dir, zip_ref)
+                self._set_permissions(file_info, extracted_path)
+                self._override_permissions(extracted_path, permission)
 
-                # If the extracted_path is a symlink, do not set the permissions. If the target of the symlink does not
-                # exist, then os.chmod will fail with FileNotFoundError
-                if not os.path.islink(extracted_path):
-                    self._set_permissions(file_info, extracted_path)
-                    self._override_permissions(extracted_path, permission)
-
-        if not os.path.islink(extracted_path):
-            self._override_permissions(output_dir, permission)
+        self._override_permissions(output_dir, permission)
 
         os.remove(zip_file_path)
 
@@ -91,28 +86,52 @@ class OSUtils(object):
         -------
         string
             Returns the target path the Zip Entry was extracted to.
+
+        Raises
+        ------
+        ValueError
+            If the entry is a symlink, or it resolves to a location outside of output_dir
         """
 
-        # Handle any regular file/directory entries
-        if not self._is_symlink(file_info):
-            return zip_ref.extract(file_info, output_dir)
+        # The archive is created by `dotnet lambda package`, which stores the content of linked files as regular
+        # files, so a symlink entry is not expected and is treated as unsupported.
+        if self._is_symlink(file_info):
+            raise ValueError(
+                f"Failed to extract '{file_info.filename}' from the zip file. Symlink entries are not supported. "
+                "Replace the symlink in your project with the file it points to and rebuild."
+            )
 
-        source = decode(zip_ref.read(file_info.filename))
-        link_name = os.path.normpath(os.path.join(output_dir, file_info.filename))
+        # output_dir can already contain links, so check where the entry resolves to before extracting it
+        output_dir_real = os.path.realpath(output_dir)
+        member_path = self._member_path(output_dir, file_info.filename)
+        for path in (os.path.dirname(member_path), member_path):
+            if not self._is_within_directory(output_dir_real, os.path.realpath(path)):
+                raise ValueError(
+                    f"Failed to extract '{file_info.filename}' from the zip file. "
+                    "The entry resolves to a location outside the output directory."
+                )
 
-        # make leading dirs if needed
-        leading_dirs = os.path.dirname(link_name)
-        if not os.path.exists(leading_dirs):
-            os.makedirs(leading_dirs)
+        return zip_ref.extract(file_info, output_dir)
 
-        # If the link already exists, delete it or symlink() fails
-        if os.path.lexists(link_name):
-            os.remove(link_name)
+    @staticmethod
+    def _member_path(output_dir, filename):
+        """
+        Return the path zipfile extracts a regular entry to: separators are normalized, and the drive,
+        empty, '.' and '..' parts of the name are dropped (see ZipFile._extract_member).
+        """
+        arcname = filename.replace("/", os.path.sep)
+        if os.path.altsep:
+            arcname = arcname.replace(os.path.altsep, os.path.sep)
+        arcname = os.path.splitdrive(arcname)[1]
+        parts = [part for part in arcname.split(os.path.sep) if part not in ("", os.path.curdir, os.path.pardir)]
+        return os.path.join(output_dir, *parts)
 
-        # Create a symbolic link pointing to source named link_name.
-        os.symlink(source, link_name)
-
-        return link_name
+    @staticmethod
+    def _is_within_directory(directory, path):
+        """
+        Check whether path is directory itself or located inside of it. Both paths are expected to be resolved.
+        """
+        return path == directory or path.startswith(directory.rstrip(os.path.sep) + os.path.sep)
 
     def _override_permissions(self, path, permission):
         """
@@ -138,8 +157,8 @@ class OSUtils(object):
             Path where the file has been extracted to
         """
 
-        # Permission information is stored in first two bytes.
-        permission = zip_file_info.external_attr >> 16
+        # Permission information is stored in first two bytes. Only the 0o755 part of the mode is applied.
+        permission = (zip_file_info.external_attr >> 16) & 0o755
         if not permission:
             # Zips created on certain Windows machines, however, might not have any permission information on them.
             # Skip setting a permission on these files.
