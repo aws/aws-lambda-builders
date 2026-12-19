@@ -498,6 +498,7 @@ class TestNodejsNpmEsbuildWorkflow(TestCase):
     @patch("aws_lambda_builders.workflows.nodejs_npm.workflow.NodejsNpmWorkflow.can_use_install_links")
     @patch("aws_lambda_builders.workflows.nodejs_npm.workflow.NodejsNpmWorkflow.get_install_action")
     def test_workflow_revert_build_in_source_copies_source(self, install_action_mock, install_links_mock):
+        # fails before the fix: the fallback flipped build_dir without adding the source copy
         install_links_mock.return_value = False
 
         workflow = NodejsNpmEsbuildWorkflow(
