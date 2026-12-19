@@ -5,9 +5,46 @@ from unittest import TestCase
 from parameterized import parameterized
 
 
-from aws_lambda_builders.actions import CopyDependenciesAction, LinkSinglePathAction, MoveDependenciesAction
+from aws_lambda_builders.actions import (
+    CopyDependenciesAction,
+    CopySourceAction,
+    LinkSinglePathAction,
+    MoveDependenciesAction,
+)
 from aws_lambda_builders.utils import copytree
+from aws_lambda_builders.workflows.custom_make.workflow import CustomMakeWorkflow
+from aws_lambda_builders.workflows.java_maven.workflow import JavaMavenWorkflow
+from aws_lambda_builders.workflows.nodejs_npm.workflow import NodejsNpmWorkflow
+from aws_lambda_builders.workflows.nodejs_npm_esbuild.workflow import NodejsNpmEsbuildWorkflow
+from aws_lambda_builders.workflows.python_pip.workflow import PythonPipWorkflow
+from aws_lambda_builders.workflows.python_uv.workflow import PythonUvWorkflow
+from aws_lambda_builders.workflows.ruby_bundler.workflow import RubyBundlerWorkflow
 from tests.testing_utils import read_link_without_junction_prefix
+
+
+class TestCopySourceAction(TestCase):
+    @parameterized.expand(
+        [
+            (CustomMakeWorkflow,),
+            (JavaMavenWorkflow,),
+            (NodejsNpmWorkflow,),
+            (NodejsNpmEsbuildWorkflow,),
+            (PythonPipWorkflow,),
+            (PythonUvWorkflow,),
+            (RubyBundlerWorkflow,),
+        ]
+    )
+    def test_must_skip_visual_studio_folder(self, workflow):
+        # Visual Studio keeps files under .vs locked while it is open (aws/aws-sam-cli#7886)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source_dir = os.path.join(tmpdir, "source")
+            target_dir = os.path.join(tmpdir, "target")
+            os.makedirs(os.path.join(source_dir, ".vs"))
+            Path(source_dir, "app.py").touch()
+
+            CopySourceAction(source_dir, target_dir, excludes=workflow.EXCLUDED_FILES).execute()
+
+            self.assertEqual(os.listdir(target_dir), ["app.py"])
 
 
 class TestCopyDependenciesAction(TestCase):
