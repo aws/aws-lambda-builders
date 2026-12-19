@@ -236,6 +236,18 @@ class TestRunPackageAction(TestCase):
 
         self.assertRaises(ActionFailedError, action.execute)
 
+    def test_unzip_error(self):
+        mode = "Release"
+
+        self.os_utils.unzip.side_effect = ValueError("Symlink entries are not supported")
+        options = {}
+        action = RunPackageAction(
+            self.source_dir, self.subprocess_dotnet, self.artifacts_dir, options, mode, os_utils=self.os_utils
+        )
+
+        with self.assertRaisesRegex(ActionFailedError, "Symlink entries are not supported"):
+            action.execute()
+
     def test_debug_configuration_set(self):
         mode = "Debug"
         options = None
