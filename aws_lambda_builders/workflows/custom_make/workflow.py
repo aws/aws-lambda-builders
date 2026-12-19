@@ -44,7 +44,7 @@ class CustomMakeWorkflow(BaseWorkflow):
                 reason="Build target {} is not found!".format(build_logical_id),
             )
 
-        subprocess_make = SubProcessMake(make_exe=self.binaries["make"].binary_path, osutils=self.os_utils)
+        subprocess_make = SubProcessMake(make_exe=self.binaries["make"], osutils=self.os_utils)
 
         # an explicitly defined working directory should take precedence
         working_directory = options.get("working_directory") or self.build_dir

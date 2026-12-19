@@ -58,6 +58,17 @@ class TestSubprocessMake(TestCase):
             ["/a/b/c/make.exe", "build_logical_id"], cwd=None, env=None, stderr="PIPE", stdout="PIPE"
         )
 
+    def test_uses_resolved_binary_path_from_binary_path_object(self):
+        class BinaryPath:
+            binary_path = "/resolved/bin/make"
+
+        self.under_test = SubProcessMake(self.osutils, make_exe=BinaryPath())
+        self.under_test.run(["build_logical_id"])
+
+        self.osutils.popen.assert_called_with(
+            ["/resolved/bin/make", "build_logical_id"], cwd=None, env=None, stderr="PIPE", stdout="PIPE"
+        )
+
     def test_uses_cwd_if_supplied(self):
         self.under_test.run(["build_logical_id"], cwd="/a/cwd")
 
