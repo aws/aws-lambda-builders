@@ -70,6 +70,18 @@ class TestGoBuilder(TestCase):
             self.under_test.build("source_dir", "output_path")
         self.assertEqual(raised.exception.args[0], "Builder Failed: some error text")
 
+    def test_raises_BuilderError_with_go_build_error_when_handler_is_missing(self):
+        self.popen.returncode = 1
+        self.popen.err = b"./main.go:3:1: syntax error: non-declaration statement outside function body\n"
+        self.under_test = GoModulesBuilder(self.osutils, self.binaries, handler=None)
+        with self.assertRaises(BuilderError) as raised:
+            self.under_test.build("source_dir", "output_path")
+        self.assertEqual(
+            raised.exception.args[0],
+            "Builder Failed: ./main.go:3:1: syntax error: non-declaration statement outside function body",
+        )
+        self.osutils.popen.assert_called_once()
+
     def test_debug_configuration_set(self):
         self.under_test = GoModulesBuilder(self.osutils, self.binaries, self.handler, "Debug")
         self.under_test.build("source_dir", "output_path")
