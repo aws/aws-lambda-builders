@@ -1,3 +1,4 @@
+import builtins
 import itertools
 import json
 import os
@@ -597,6 +598,25 @@ class TestNodejsNpmLinkDependencyClosureAction(TestCase):
         self._action().execute()
 
         self.assertEqual(self._linked(), {"mystery"})
+
+    def test_reads_utf8_workspace_manifest_under_cp1252_default_encoding(self):
+        self._package("endpoints/fn", "@mono/fn")
+        shared = self._package("packages/shared", "@mono/shared")
+        with open(os.path.join(shared, "package.json"), "w", encoding="utf-8") as manifest:
+            json.dump({"name": "@mono/shared", "author": "Łukasz"}, manifest, ensure_ascii=False)
+        self.subprocess_npm.resolve_dependency_closure.return_value = [self.root, self.install_dir, shared]
+
+        orig_open = builtins.open
+
+        def cp1252_open(file, mode="r", *args, **kwargs):
+            if "b" not in mode and "encoding" not in kwargs and (len(args) < 2 or args[1] is None):
+                kwargs["encoding"] = "cp1252"
+            return orig_open(file, mode, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=cp1252_open):
+            self._action().execute()
+
+        self.assertEqual(self._linked(), {"@mono/shared"})
 
 
 class TestNodejsNpmInstallActionOmitDev(TestCase):
