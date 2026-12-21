@@ -13,6 +13,7 @@ from aws_lambda_builders.workflows.nodejs_npm_esbuild.exceptions import EsbuildE
 LOG = logging.getLogger(__name__)
 
 EXTERNAL_KEY = "external"
+NODE_MODULES_EXTERNAL = "./node_modules/*"
 # minimum esbuild version required to use "--external"
 MINIMUM_VERSION_FOR_EXTERNAL = "0.14.13"
 
@@ -74,8 +75,9 @@ class EsbuildBundleAction(BaseAction):
         ActionFailedError
             when esbuild packaging fails
         """
+        bundler_config = self._bundler_config.copy()
         esbuild_command = EsbuildCommandBuilder(
-            self._working_directory, self._output_directory, self._bundler_config, self._osutils, self._manifest
+            self._working_directory, self._output_directory, bundler_config, self._osutils, self._manifest
         )
 
         if self._should_bundle_deps_externally():
@@ -85,10 +87,11 @@ class EsbuildBundleAction(BaseAction):
                 subprocess_esbuild=self._subprocess_esbuild,
             )
             esbuild_command.build_with_no_dependencies()
-            if EXTERNAL_KEY in self._bundler_config:
-                # Already marking everything as external,
-                # shouldn't attempt to do it again when building args from config
-                self._bundler_config.pop(EXTERNAL_KEY)
+            # The dependency marker is expanded into manifest packages above.
+            # Keep any other explicitly configured external patterns.
+            external = bundler_config.pop(EXTERNAL_KEY, [])
+            if isinstance(external, list):
+                bundler_config[EXTERNAL_KEY] = [pattern for pattern in external if pattern != NODE_MODULES_EXTERNAL]
 
         args = (
             esbuild_command.build_entry_points().build_default_values().build_esbuild_args_from_config().get_command()
@@ -106,7 +109,7 @@ class EsbuildBundleAction(BaseAction):
         :rtype: boolean
         :return: True if all dependencies should be marked as external
         """
-        return self._skip_deps or "./node_modules/*" in self._bundler_config.get(EXTERNAL_KEY, [])
+        return self._skip_deps or NODE_MODULES_EXTERNAL in self._bundler_config.get(EXTERNAL_KEY, [])
 
 
 def check_minimum_esbuild_version(
