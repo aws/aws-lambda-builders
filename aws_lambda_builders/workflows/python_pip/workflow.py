@@ -64,6 +64,7 @@ class PythonPipWorkflow(BaseWorkflow):
         # TODO: Move the commonly ignored files to base class
         ".vscode",
         ".idea",
+        ".vs",
     )
 
     PYTHON_VERSION_THREE = "3"

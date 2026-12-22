@@ -39,7 +39,7 @@ class NodejsNpmEsbuildWorkflow(BaseWorkflow):
 
     CAPABILITY = Capability(language="nodejs", dependency_manager="npm-esbuild", application_framework=None)
 
-    EXCLUDED_FILES = (".aws-sam", ".git", "node_modules")
+    EXCLUDED_FILES = (".aws-sam", ".git", ".vs", "node_modules")
 
     CONFIG_PROPERTY = "aws_sam"
 
