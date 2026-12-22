@@ -9,6 +9,8 @@ from aws_lambda_builders.architecture import X86_64
 from aws_lambda_builders.utils import get_goarch
 from aws_lambda_builders.workflow import BuildMode
 
+from .utils import is_strictly_inside
+
 LOG = logging.getLogger(__name__)
 
 
@@ -72,6 +74,18 @@ class GoModulesBuilder(object):
 
         if p.returncode != 0:
             LOG.debug(err.decode("utf8").strip())
+            # Only descend into the handler's directory when it stays inside the source directory,
+            # so a crafted handler cannot point the build at code outside the project
+            if not self.handler:
+                raise BuilderError(message=err.decode("utf8").strip())
+            if not is_strictly_inside(source_dir_path, Path(source_dir_path, self.handler)):
+                LOG.warning(
+                    "Go files not found in %s. Not looking in the directory of handler '%s' because it resolves "
+                    "outside the source directory.",
+                    source_dir_path,
+                    self.handler,
+                )
+                raise BuilderError(message=err.decode("utf8").strip())
             LOG.debug("Go files not found. Attempting to build for Go files in a different directory")
             process, p_out, p_err = self._attempt_to_build_from_handler(cmd, source_dir_path, env)
             if process.returncode != 0:
