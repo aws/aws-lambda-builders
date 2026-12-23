@@ -195,16 +195,18 @@ class UvConfig:
             args.append("--no-cache")
         return args
 
-    def to_uv_args(self) -> List[str]:
-        """Convert configuration to UV command line arguments."""
+    def index_args(self) -> List[str]:
+        """Share package index arguments between lock generation and installation."""
         args = []
-
         if self.index_url:
             args.extend(["--index-url", self.index_url])
-
         for extra_url in self.extra_index_urls:
             args.extend(["--extra-index-url", extra_url])
+        return args
 
+    def to_uv_args(self) -> List[str]:
+        """Convert configuration to UV command line arguments."""
+        args = self.index_args()
         args.extend(self.cache_args())
 
         if self.prerelease != "disallow":
