@@ -1043,8 +1043,8 @@ class TestPackageEdgeCases(object):
 
     def test_package_data_dir_property(self):
         pkg = Package("", "test_package-1.2.3-py3-none-any.whl", sys.executable)
-        # The data_dir uses the normalized name and version
-        assert pkg.data_dir == "test-package-1.2.3.data"
+        # The data_dir uses the escaped name from the wheel filename, not the normalized name
+        assert pkg.data_dir == "test_package-1.2.3.data"
 
 
 class TestSubprocessPipEdgeCases(object):
