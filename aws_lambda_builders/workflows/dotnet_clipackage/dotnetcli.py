@@ -3,6 +3,9 @@ Wrapper around calls to dotent CLI through a subprocess.
 """
 
 import logging
+import os
+
+from filelock import FileLock
 
 from aws_lambda_builders.utils import decode
 from aws_lambda_builders.workflows.dotnet_clipackage.utils import OSUtils
@@ -52,9 +55,16 @@ class SubprocessDotnetCLI(object):
         # DotNet output is in system locale dependent encoding
         # https://learn.microsoft.com/en-us/dotnet/api/system.console.outputencoding?view=net-6.0#remarks
         # "The default code page that the console uses is determined by the system locale."
-        p = self.os_utils.popen(invoke_dotnet, stdout=self.os_utils.pipe, stderr=self.os_utils.pipe, cwd=cwd)
-
-        out, err = p.communicate()
+        # Global tool updates uninstall/reinstall the tool. Coordinate both updates
+        # and package commands across builder processes sharing the SDK profile.
+        home = os.environ.get("DOTNET_CLI_HOME") or os.path.expanduser("~")
+        if not os.path.isabs(home):
+            home = os.path.abspath(os.path.join(cwd or os.curdir, home))
+        lock_dir = os.path.join(home, ".dotnet")
+        os.makedirs(lock_dir, exist_ok=True)
+        with FileLock(os.path.join(lock_dir, "aws-lambda-builders.lock")):
+            p = self.os_utils.popen(invoke_dotnet, stdout=self.os_utils.pipe, stderr=self.os_utils.pipe, cwd=cwd)
+            out, err = p.communicate()
 
         # The package command contains lots of useful information on how the package was created and
         # information when the package command was not successful. For that reason the output is
