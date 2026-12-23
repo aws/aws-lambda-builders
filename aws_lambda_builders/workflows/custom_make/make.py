@@ -8,6 +8,8 @@ import shutil
 import sys
 import threading
 
+from aws_lambda_builders.utils import decode
+
 LOG = logging.getLogger(__name__)
 
 
@@ -102,7 +104,7 @@ class SubProcessMake(object):
             sys.stderr.flush()
 
             # Gather total stdout
-            decoded_line = line.decode("utf-8").strip()
+            decoded_line = decode(line, "utf-8")
             stdout += decoded_line
 
         # Wait for the process to exit and stderr thread to end.
@@ -111,6 +113,6 @@ class SubProcessMake(object):
 
         if return_code != 0:
             # Raise an Error with the appropriate value from the stderr buffer.
-            raise MakeExecutionError(message=stderr_buf.getvalue().decode("utf8").strip())
+            raise MakeExecutionError(message=decode(stderr_buf.getvalue(), "utf-8"))
 
         return stdout
