@@ -77,7 +77,11 @@ class SubProcessMake(object):
         if not args:
             raise ValueError("requires at least one arg")
 
-        invoke_make = [self.make_exe] + args
+        make_exe = self.make_exe
+        if hasattr(make_exe, "binary_path"):
+            # The workflow hands over the BinaryPath; sanitize fills in binary_path during validation.
+            make_exe = make_exe.binary_path or ("make.exe" if self.osutils.is_windows() else "make")
+        invoke_make = [make_exe] + args
 
         LOG.debug("executing Make: %s", invoke_make)
 
