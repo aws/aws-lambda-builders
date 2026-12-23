@@ -112,6 +112,30 @@ class TestEsbuildBundleAction(TestCase):
             cwd="source",
         )
 
+    @parameterized.expand(
+        [
+            ("skip_dependencies", True, ["runtime-only"]),
+            ("external_dependencies", False, ["./node_modules/*", "runtime-only"]),
+            ("both", True, ["./node_modules/*", "runtime-only"]),
+        ]
+    )
+    def test_preserves_explicit_externals_when_excluding_dependencies(self, name, skip_deps, external):
+        self.osutils.parse_json.return_value = {"dependencies": {"manifest-dep": "1.0.0"}}
+        config = {"entry_points": ["x.js"], "external": external.copy()}
+        action = EsbuildBundleAction(
+            "source", "artifacts", config, self.osutils, self.subprocess_esbuild, "package.json", skip_deps
+        )
+
+        action.execute()
+        first_command = self.subprocess_esbuild.run.call_args.args[0]
+        self.assertIn("--external:manifest-dep", first_command)
+        self.assertIn("--external:runtime-only", first_command)
+        self.assertNotIn("--external:./node_modules/*", first_command)
+        self.assertEqual(config["external"], external)
+
+        action.execute()
+        self.assertEqual(self.subprocess_esbuild.run.call_args.args[0], first_command)
+
     def test_packages_with_custom_loaders(self):
         action = EsbuildBundleAction(
             "source",
@@ -276,7 +300,7 @@ class TestEsbuildBundleAction(TestCase):
             "package.json",
         )
         action.execute()
-        self.assertNotIn("external", action._bundler_config)
+        self.assertEqual(action._bundler_config["external"], "./node_modules/*")
         self.subprocess_esbuild.run.assert_called_with(
             [
                 "--external:@faker-js/faker",

@@ -316,6 +316,31 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         output_dependencies_files = set(os.listdir(os.path.join(self.dependencies_dir)))
         self.assertNotIn(expected_dependencies_files, output_dependencies_files)
 
+    def test_external_module_preserved_with_dependency_layer(self):
+        source_dir = Path(self.temp_testdata_dir, "with-deps-no-node_modules")
+        (source_dir / "included.js").write_text(
+            'exports.handler = () => [require("minimal-request-promise"), require("runtime-only")];', encoding="utf-8"
+        )
+        options = {"entry_points": ["included.js"], "external": ["runtime-only"]}
+
+        self.builder.build(
+            str(source_dir),
+            self.artifacts_dir,
+            self.scratch_dir,
+            str(source_dir / "package.json"),
+            runtime="nodejs22.x",
+            options=options,
+            dependencies_dir=self.dependencies_dir,
+            download_dependencies=True,
+            combine_dependencies=False,
+            experimental_flags=[],
+            executable_search_paths=[self.binpath],
+        )
+
+        output = Path(self.artifacts_dir, "included.js").read_text(encoding="utf-8")
+        self.assertIn('require("minimal-request-promise")', output)
+        self.assertIn('require("runtime-only")', output)
+
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_javascript_project_with_external(self, runtime):
         source_dir = os.path.join(self.TEST_DATA_FOLDER, "with-deps-esbuild-externals")
