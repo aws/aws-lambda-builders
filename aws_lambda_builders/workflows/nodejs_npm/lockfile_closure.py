@@ -70,6 +70,16 @@ def _entry_dir(project_root: str, key: str, entry: Dict) -> str:
     return os.path.join(project_root, *key.split("/")) if key else project_root
 
 
+def _load_json_dict(path: str) -> Optional[Dict]:
+    """Read a UTF-8 JSON object from `path`, returning None on I/O, decode, or shape errors."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _lockfile_packages(project_root: str) -> Optional[Dict]:
     """
     The packages map of whichever lockfile under `project_root` parses, hidden one first.
@@ -81,23 +91,18 @@ def _lockfile_packages(project_root: str) -> Optional[Dict]:
         os.path.join(project_root, name) for name in ("npm-shrinkwrap.json", "package-lock.json")
     ]
     for path in candidates:
-        try:
-            with open(path) as handle:
-                lock = json.load(handle)
-        except (OSError, ValueError):
-            continue
-        if lock.get("lockfileVersion", 1) >= MINIMUM_LOCKFILE_VERSION and "packages" in lock:
+        lock = _load_json_dict(path)
+        if lock is not None and lock.get("lockfileVersion", 1) >= MINIMUM_LOCKFILE_VERSION and "packages" in lock:
             return lock["packages"]
     return None
 
 
 def _declared_dev_dependencies(directory: str) -> Set[str]:
     """The names in one manifest's `devDependencies`, empty when it cannot be read."""
-    try:
-        with open(os.path.join(directory, "package.json")) as handle:
-            return set(json.load(handle).get("devDependencies") or {})
-    except (OSError, ValueError, AttributeError):
+    manifest = _load_json_dict(os.path.join(directory, "package.json"))
+    if manifest is None:
         return set()
+    return set(manifest.get("devDependencies") or {})
 
 
 def dev_packages(project_root: str, install_dir: str) -> Tuple[Set[str], Set[str]]:
@@ -137,10 +142,8 @@ def production_closure(project_root: str, install_dir: str) -> Optional[List[str
         LOG.debug("NODEJS no current hidden lockfile under %s; asking npm instead", project_root)
         return None
 
-    try:
-        with open(hidden_lockfile_path(project_root)) as handle:
-            lock = json.load(handle)
-    except (OSError, ValueError):
+    lock = _load_json_dict(hidden_lockfile_path(project_root))
+    if lock is None:
         return None
 
     if lock.get("lockfileVersion", 1) < MINIMUM_LOCKFILE_VERSION or "packages" not in lock:

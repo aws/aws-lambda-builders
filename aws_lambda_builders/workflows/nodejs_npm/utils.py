@@ -67,7 +67,7 @@ class OSUtils(object):
         return platform.system().lower() == "windows"
 
     def parse_json(self, path):
-        with open(path) as json_file:
+        with open(path, encoding="utf-8") as json_file:
             return json.load(json_file)
 
     def check_output(self, path):

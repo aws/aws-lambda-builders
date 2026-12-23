@@ -1,10 +1,24 @@
+import builtins
 import json
 import os
 import shutil
 import tempfile
 from unittest import TestCase
+from unittest.mock import patch
 
-from aws_lambda_builders.workflows.nodejs_npm.lockfile_closure import hidden_lockfile_path, production_closure
+from aws_lambda_builders.workflows.nodejs_npm.lockfile_closure import (
+    dev_packages,
+    hidden_lockfile_path,
+    production_closure,
+)
+
+_ORIG_OPEN = builtins.open
+
+
+def _cp1252_default_open(file, mode="r", *args, **kwargs):
+    if "b" not in mode and "encoding" not in kwargs and (len(args) < 2 or args[1] is None):
+        kwargs["encoding"] = "cp1252"
+    return _ORIG_OPEN(file, mode, *args, **kwargs)
 
 
 class TestProductionClosure(TestCase):
@@ -47,8 +61,8 @@ class TestProductionClosure(TestCase):
     def _write_lockfile(self, lock):
         path = hidden_lockfile_path(self.project_root)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as handle:
-            json.dump(lock, handle)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(lock, handle, ensure_ascii=False)
         # the resolver refuses one older than the tree, and these tests make the folders first
         tree = os.path.getmtime(os.path.join(self.project_root, "node_modules"))
         os.utime(path, (tree + 1, tree + 1))
@@ -163,3 +177,34 @@ class TestProductionClosure(TestCase):
         os.remove(self.lockfile_path)
 
         self.assertIsNone(self._closure("functions/fn-a"))
+
+    def test_reads_utf8_lockfiles_and_manifests_under_cp1252_default_encoding(self):
+        cafe_rel = "packages/café"
+        os.makedirs(os.path.join(self.project_root, "packages", "café"), exist_ok=True)
+        self.lock["packages"][""]["author"] = "Łukasz"
+        self.lock["packages"]["functions/fn-a"]["dependencies"] = {"@mono/café": "^1.0.0"}
+        self.lock["packages"][cafe_rel] = {
+            "name": "@mono/café",
+            "version": "1.0.0",
+            "dependencies": {"lodash": "^4.17.20"},
+        }
+        self.lock["packages"]["node_modules/@mono/café"] = {"link": True, "resolved": cafe_rel}
+        self.lockfile_path = self._write_lockfile(self.lock)
+
+        with open(os.path.join(self.project_root, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump(
+                {"name": "mono", "author": "Łukasz", "devDependencies": {"eslint": "^9.0.0"}},
+                handle,
+                ensure_ascii=False,
+            )
+
+        with patch("builtins.open", side_effect=_cp1252_default_open):
+            closure = self._closure("functions/fn-a")
+            dev_dirs, _ = dev_packages(self.project_root, os.path.join(self.project_root, "functions", "fn-a"))
+            os.remove(self.lockfile_path)
+            _, dev_names = dev_packages(self.project_root, os.path.join(self.project_root, "functions", "fn-a"))
+
+        self.assertIsNotNone(closure)
+        self.assertIn(os.path.join(os.path.realpath(self.project_root), "packages", "café"), closure)
+        self.assertIn(os.path.join(os.path.realpath(self.project_root), "node_modules", "eslint"), dev_dirs)
+        self.assertEqual(dev_names, {"eslint"})
