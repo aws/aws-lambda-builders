@@ -88,18 +88,7 @@ class NodejsNpmEsbuildWorkflow(BaseWorkflow):
             )
 
         # if we're building in the source directory, we don't have to copy the source code
-        self.actions = (
-            []
-            if is_building_in_source
-            else [CopySourceAction(source_dir=self.source_dir, dest_dir=self.build_dir, excludes=self.EXCLUDED_FILES)]
-        )
-
-        if is_external_manifest and not is_building_in_source:
-            # copy the manifest file (package.json) to the build directory in case if the manifest file is not in the
-            # same directory as the source code, and customer is not building in source.
-            self.actions.append(
-                CopySourceAction(source_dir=self.manifest_dir, dest_dir=self.build_dir, excludes=self.EXCLUDED_FILES)
-            )
+        self.actions = [] if is_building_in_source else self._copy_source_actions(is_external_manifest)
 
         if self.download_dependencies:
             if is_building_in_source and not NodejsNpmWorkflow.can_use_install_links(self.subprocess_npm):
@@ -107,6 +96,10 @@ class NodejsNpmEsbuildWorkflow(BaseWorkflow):
 
                 is_building_in_source = False
                 self.build_dir = self._select_build_dir(build_in_source=False)
+                # The actions above were built for an in-source build, so they have no copy;
+                # add the source (and an external manifest, which lives outside the source
+                # directory) now that the build runs elsewhere.
+                self.actions.extend(self._copy_source_actions(is_external_manifest))
 
             self.actions.append(
                 NodejsNpmWorkflow.get_install_action(
@@ -166,6 +159,17 @@ class NodejsNpmEsbuildWorkflow(BaseWorkflow):
                 LinkSourceAction(self.dependencies_dir, self.scratch_dir),
                 bundle_action,
             ]
+
+    def _copy_source_actions(self, is_external_manifest):
+        """The copy actions a build that runs outside the source directory needs."""
+        actions = [CopySourceAction(source_dir=self.source_dir, dest_dir=self.build_dir, excludes=self.EXCLUDED_FILES)]
+        if is_external_manifest:
+            # copy the manifest file (package.json) to the build directory in case if the manifest file is not in the
+            # same directory as the source code, and customer is not building in source.
+            actions.append(
+                CopySourceAction(source_dir=self.manifest_dir, dest_dir=self.build_dir, excludes=self.EXCLUDED_FILES)
+            )
+        return actions
 
     def get_build_properties(self):
         """
