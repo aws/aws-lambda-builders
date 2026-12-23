@@ -88,6 +88,22 @@ class TestSubprocessMake(TestCase):
 
         self.assertEqual(raised.exception.args[0], "Make Failed: some error text")
 
+    def test_returns_popen_out_when_it_is_not_valid_utf8(self):
+        self.popen.stdout = [b"caf\xe9 built\n"]
+
+        result = self.under_test.run(["build_logical_id"])
+
+        self.assertEqual(result, "caf\ufffd built")
+
+    def test_raises_MakeExecutionError_when_err_text_is_not_valid_utf8(self):
+        self.popen.returncode = 1
+        self.popen.stderr = io.BytesIO(b"caf\xe9 failed\n")
+
+        with self.assertRaises(MakeExecutionError) as raised:
+            self.under_test.run(["build-logical_id"])
+
+        self.assertEqual(raised.exception.args[0], "Make Failed: caf\ufffd failed")
+
     def test_raises_ValueError_if_args_not_a_list(self):
         with self.assertRaises(ValueError) as raised:
             self.under_test.run(("build-logical_id"))
