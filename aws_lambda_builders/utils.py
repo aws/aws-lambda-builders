@@ -441,6 +441,9 @@ def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -
     _remove_tar_member_path(path, member, written)
 
     if member.issym():
+        if not _is_within_directory(dest, _realpath_allow_missing(os.path.join(parent, linkname))):
+            # checked again from the real directory the link is created in
+            raise tarfile.ExtractError(f"Tar member {member.name!r} links outside {dest}: {member.linkname!r}")
         try:
             os.symlink(linkname, path)
             return None
@@ -499,7 +502,7 @@ def _is_extracted_file(path: str, target: str, written: Set[Tuple[int, int]]) ->
 
 def _set_file_mode_and_time(path: str, mode: int, mtime: int) -> None:
     """Sets the mode and time of the regular file path, which is not a link, through a descriptor where possible"""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, mode)

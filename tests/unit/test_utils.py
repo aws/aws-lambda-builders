@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 
 from unittest import TestCase, skipIf
+
+from tests.testing_utils import read_link_without_junction_prefix
 from unittest.mock import patch, Mock, MagicMock
 
 from aws_lambda_builders import utils
@@ -617,6 +619,24 @@ class TestExtractTarMembers(TestCase):
         )
 
     @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_rejects_links_outside_with_a_lexical_realpath(self):
+        # the realpath shortcut on Windows normalizes 's/..' as text before it resolves 's'
+        lexical = lambda path: os.path.realpath(os.path.normpath(path))  # noqa: E731
+        with patch.object(utils, "_realpath_allow_missing", side_effect=lexical):
+            self._assert_cases(
+                {
+                    "symlink_under_link_to_unpack_dir": (
+                        [("sym", "s", "."), ("sym", "s/a", "../q")],
+                        tarfile.ExtractError,
+                    ),
+                    "symlink_under_nested_link": (
+                        [("dir", "d"), ("sym", "s", "d"), ("sym", "s/a", "../../q")],
+                        tarfile.ExtractError,
+                    ),
+                }
+            )
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
     def test_retargeted_link_target_is_normalized(self):
         self._extract(("sym", "a", "b/../outside"), ("sym", "b", "."))
 
@@ -642,7 +662,7 @@ class TestExtractTarMembers(TestCase):
         with self.assertRaises(tarfile.ExtractError):
             self._extract(("file", "existing/f"))
 
-        self.assertEqual(os.readlink(self.unpack_dir / "existing"), str(self.outside_dir))
+        self.assertEqual(read_link_without_junction_prefix(str(self.unpack_dir / "existing")), str(self.outside_dir))
         self.assertEqual(self._snapshot(self.outside_dir), before)
 
     def test_symlink_falls_back_to_a_copy_when_symlinks_fail(self):
