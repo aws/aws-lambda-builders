@@ -1,11 +1,14 @@
 import os
 import pathlib
-import shutil
-import sys
 import platform
+import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from unittest import TestCase, skipIf
 from unittest.mock import patch
 
@@ -59,6 +62,89 @@ class TestPythonUvWorkflow(TestCase):
         shutil.rmtree(self.artifacts_dir)
         shutil.rmtree(self.scratch_dir)
         shutil.rmtree(self.dependencies_dir)
+
+    @parameterized.expand([(False,), (True,)])
+    @skipIf(which("uv") is None, "uv not available")
+    def test_workflow_installs_dependency_pinned_to_explicit_index(self, include_local_wheel):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source_dir = root / "function"
+            source_dir.mkdir()
+            package_dir = root / "private" / "private-demo"
+            package_dir.mkdir(parents=True)
+            (root / "default").mkdir()
+
+            def write_wheel(package_name, directory):
+                wheel_name = f"{package_name}-1.0-py3-none-any.whl"
+                dist_info = f"{package_name}-1.0.dist-info"
+                with zipfile.ZipFile(directory / wheel_name, "w") as wheel:
+                    wheel.writestr(f"{package_name}.py", "VALUE = 1\n")
+                    wheel.writestr(
+                        f"{dist_info}/METADATA", f"Metadata-Version: 2.1\nName: {package_name}\nVersion: 1.0\n"
+                    )
+                    wheel.writestr(
+                        f"{dist_info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+                    )
+                    wheel.writestr(f"{dist_info}/RECORD", "")
+                return wheel_name
+
+            wheel_name = write_wheel("private_demo", package_dir)
+            local_requirement = local_source = ""
+            if include_local_wheel:
+                local_wheel = write_wheel("local_demo", root)
+                local_requirement = ', "local-demo==1.0"'
+                local_source = f'local-demo = {{ path = "../{local_wheel}" }}'
+            (package_dir / "index.html").write_text(f'<a href="{wheel_name}">{wheel_name}</a>', encoding="utf-8")
+
+            handler = partial(SimpleHTTPRequestHandler, directory=directory)
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                origin = f"http://127.0.0.1:{server.server_port}"
+                manifest = source_dir / "pyproject.toml"
+                manifest.write_text(
+                    f'''
+[project]
+name = "lambda-demo"
+version = "1.0"
+requires-python = ">=3.10"
+dependencies = ["private-demo==1.0"{local_requirement}]
+[tool.uv.sources]
+private-demo = {{ index = "private" }}
+{local_source}
+[[tool.uv.index]]
+name = "private"
+url = "{origin}/private/"
+explicit = true
+[[tool.uv.index]]
+url = "{origin}/default/"
+default = true
+''',
+                    encoding="utf-8",
+                )
+                worker = Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+                    lock = source_dir / "uv.lock"
+                    if include_local_wheel:
+                        subprocess.run(["uv", "lock", "--python", python_version], cwd=source_dir, check=True)
+                        original_lock = lock.read_bytes()
+                    LambdaBuilder(language="python", dependency_manager="uv", application_framework=None).build(
+                        str(source_dir),
+                        self.artifacts_dir,
+                        self.scratch_dir,
+                        str(manifest),
+                        runtime=f"python{python_version}",
+                        experimental_flags=self.experimental_flags,
+                    )
+                    if include_local_wheel:
+                        self.assertEqual(lock.read_bytes(), original_lock)
+                finally:
+                    server.shutdown()
+                    worker.join()
+
+            self.assertEqual((pathlib.Path(self.artifacts_dir) / "private_demo.py").read_text(), "VALUE = 1\n")
+            if include_local_wheel:
+                self.assertEqual((pathlib.Path(self.artifacts_dir) / "local_demo.py").read_text(), "VALUE = 1\n")
 
     @skipIf(which("uv") is None, "uv not available")
     def test_workflow_uses_requirements_txt_file(self):
