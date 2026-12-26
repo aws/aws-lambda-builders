@@ -583,24 +583,18 @@ class PythonUvDependencyBuilder:
         return False
 
     @staticmethod
-    def _make_pylock_paths_absolute(pylock_path: str, workspace_dir: str) -> None:
-        """Keep UV's workspace-relative artifact paths valid in the scratch directory."""
-        with open(pylock_path, "rb") as lock_file:
-            lock = tomllib.load(lock_file)
-
-        changed = False
+    def _write_pylock(export: str, pylock_path: str, workspace_dir: str) -> None:
+        """Write the export to scratch with its local artifact paths resolved."""
+        lock = tomllib.loads(export)
         for package in lock.get("packages", []):
             artifacts = [package.get(kind, {}) for kind in ("directory", "archive", "sdist")]
             artifacts.extend(package.get("wheels", []))
             for artifact in artifacts:
-                local_path = artifact.get("path")
-                if local_path is not None and not os.path.isabs(local_path):
-                    artifact["path"] = os.path.abspath(os.path.join(workspace_dir, local_path))
-                    changed = True
+                if "path" in artifact:
+                    artifact["path"] = os.path.abspath(os.path.join(workspace_dir, artifact["path"]))
 
-        if changed:
-            with open(pylock_path, "wb") as lock_file:
-                tomli_w.dump(lock, lock_file)
+        with open(pylock_path, "wb") as lock_file:
+            tomli_w.dump(lock, lock_file)
 
     def _build_from_lock_file(
         self,
@@ -640,18 +634,27 @@ class PythonUvDependencyBuilder:
                 "--no-default-groups",  # Exclude PEP 735 default groups (e.g. dev/test) from Lambda zips
                 # Install package bodies instead of editable .pth links, which break in Lambda zips.
                 "--no-editable",
-                "--output-file",
-                temp_requirements,
                 # We want to specify the version because `uv export` might default to using a different one
                 # This is important for dependencies that use different versions depending on python version
                 "--python",
                 python_version,
             ]
+            export_dir = project_dir
+            if export_format == "pylock.toml":
+                # Without an output filename, UV versions resolve paths against
+                # either the workspace or the working directory. Make those agree
+                # while selecting the requested project or workspace member.
+                if workspace_dir is None:
+                    workspace_dir = self._resolve_workspace_dir(project_dir)
+                export_dir = workspace_dir
+                export_args.extend(["--project", os.path.abspath(project_dir)])
+            else:
+                export_args.extend(["--output-file", temp_requirements])
             export_args.extend(config.to_export_args())
             export_args.extend(self._lock_export_options(lock_path))
             export_args.extend(config.cache_args())
 
-            rc, stdout, stderr = self._uv_runner._uv.run_uv_command(export_args, cwd=project_dir)
+            rc, stdout, stderr = self._uv_runner._uv.run_uv_command(export_args, cwd=export_dir)
             if rc != 0:
                 raise LockFileError(reason=f"Failed to export lock file: {stderr}")
 
@@ -660,7 +663,7 @@ class PythonUvDependencyBuilder:
             if workspace_dir is None:
                 workspace_dir = self._resolve_workspace_dir(project_dir)
             if export_format == "pylock.toml":
-                self._make_pylock_paths_absolute(temp_requirements, workspace_dir)
+                self._write_pylock(stdout, temp_requirements, workspace_dir)
 
             # Install with platform targeting
             self._uv_runner.install_requirements(

@@ -63,13 +63,18 @@ class TestPythonUvWorkflow(TestCase):
         shutil.rmtree(self.scratch_dir)
         shutil.rmtree(self.dependencies_dir)
 
-    @parameterized.expand([(False,), (True,)])
+    @parameterized.expand([("standalone",), ("local_wheel",), ("workspace",)])
     @skipIf(which("uv") is None, "uv not available")
-    def test_workflow_installs_dependency_pinned_to_explicit_index(self, include_local_wheel):
+    def test_workflow_installs_dependency_pinned_to_explicit_index(self, layout):
+        include_local_wheel = layout != "standalone"
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             source_dir = root / "function"
             source_dir.mkdir()
+            workspace_dir = source_dir
+            if layout == "workspace":
+                workspace_dir = root
+                (root / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["function"]\n', encoding="utf-8")
             package_dir = root / "private" / "private-demo"
             package_dir.mkdir(parents=True)
             (root / "default").mkdir()
@@ -124,7 +129,7 @@ default = true
                 worker.start()
                 try:
                     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-                    lock = source_dir / "uv.lock"
+                    lock = workspace_dir / "uv.lock"
                     if include_local_wheel:
                         subprocess.run(["uv", "lock", "--python", python_version], cwd=source_dir, check=True)
                         original_lock = lock.read_bytes()
