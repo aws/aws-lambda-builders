@@ -8,6 +8,13 @@ import os
 import re
 from typing import Dict, List, Optional, Set
 
+import tomli_w
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 from aws_lambda_builders.architecture import ARM64, X86_64
 
 from .exceptions import LockFileError, MissingUvError, UvBuildError, UvInstallationError
@@ -514,19 +521,18 @@ class PythonUvDependencyBuilder:
         return False
 
     @staticmethod
-    def _lock_export_options(lock_path: str) -> List[str]:
-        """Reuse the resolver settings that produced the lock when checking it for export."""
-        try:
-            import tomllib
-        except ModuleNotFoundError:  # Python 3.10
-            import tomli as tomllib
-
+    def _read_lock_file(lock_path: str) -> Dict:
         try:
             with open(lock_path, "rb") as lock_file:
-                options = tomllib.load(lock_file).get("options", {})
+                return tomllib.load(lock_file)
         except FileNotFoundError:
             # Leave missing-lock diagnostics to UV.
-            return []
+            return {}
+
+    @classmethod
+    def _lock_export_options(cls, lock_path: str) -> List[str]:
+        """Reuse the resolver settings that produced the lock when checking it for export."""
+        options = cls._read_lock_file(lock_path).get("options", {})
 
         # Relative cutoffs also store a placeholder date for backwards compatibility.
         if "exclude-newer-span" in options:
@@ -551,27 +557,44 @@ class PythonUvDependencyBuilder:
             args.extend(["--exclude-newer-package", f"{package}={value}"])
         return args
 
-    @staticmethod
-    def _check_prune_names(lock_path: str, prune: List[str]) -> None:
+    @classmethod
+    def _check_prune_names(cls, lock_path: str, prune: List[str]) -> None:
         """Fail on prune names missing from the lock; `uv export --prune` ignores them silently."""
         if not prune:
             return
-        try:
-            import tomllib
-        except ModuleNotFoundError:  # Python 3.10
-            import tomli as tomllib
-
-        try:
-            with open(lock_path, "rb") as lock_file:
-                packages = tomllib.load(lock_file).get("package", [])
-        except FileNotFoundError:
-            # Leave missing-lock diagnostics to UV.
+        lock = cls._read_lock_file(lock_path)
+        if not lock:
             return
+        packages = lock.get("package", [])
 
         locked = {package.get("name") for package in packages if isinstance(package, dict)}
         missing = [name for name in prune if normalize_package_name(name) not in locked]
         if missing:
             raise LockFileError(reason=f"Build option uv_prune names packages not in {lock_path}: {', '.join(missing)}")
+
+    @classmethod
+    def _lock_has_index_pins(cls, lock_path: str) -> bool:
+        """Check uv's lock metadata for dependencies pinned to a named index."""
+        for package in cls._read_lock_file(lock_path).get("package", []):
+            metadata = package.get("metadata", {})
+            requirements = [metadata.get("requires-dist", []), *metadata.get("requires-dev", {}).values()]
+            if any("index" in requirement for group in requirements for requirement in group):
+                return True
+        return False
+
+    @staticmethod
+    def _write_pylock(export: str, pylock_path: str, workspace_dir: str) -> None:
+        """Write the export to scratch with its local artifact paths resolved."""
+        lock = tomllib.loads(export)
+        for package in lock.get("packages", []):
+            artifacts = [package.get(kind, {}) for kind in ("directory", "archive", "sdist")]
+            artifacts.extend(package.get("wheels", []))
+            for artifact in artifacts:
+                if "path" in artifact:
+                    artifact["path"] = os.path.abspath(os.path.join(workspace_dir, artifact["path"]))
+
+        with open(pylock_path, "wb") as lock_file:
+            tomli_w.dump(lock, lock_file)
 
     def _build_from_lock_file(
         self,
@@ -586,7 +609,7 @@ class PythonUvDependencyBuilder:
     ) -> None:
         """Build dependencies from uv.lock file.
 
-        Uses uv export to convert lock file to requirements.txt, then installs
+        Uses uv export to create an installable lock snapshot, then installs
         with uv pip install which supports cross-platform builds (--python-platform).
         This is necessary because uv sync doesn't support platform targeting.
         """
@@ -597,30 +620,41 @@ class PythonUvDependencyBuilder:
                 project_dir = os.path.dirname(lock_path)
             self._check_prune_names(lock_path, config.prune)
 
-            # Export lock file to requirements.txt for platform-specific install
-            # Export and install may run from different directories in a workspace
-            temp_requirements = os.path.abspath(os.path.join(scratch_dir, "lock_requirements.txt"))
+            # A requirements.txt export drops package-level index pins. A pylock
+            # export retains the resolved distribution URLs for platform selection.
+            export_format = "pylock.toml" if self._lock_has_index_pins(lock_path) else "requirements.txt"
+            export_name = "pylock.toml" if export_format == "pylock.toml" else "lock_requirements.txt"
+            temp_requirements = os.path.abspath(os.path.join(scratch_dir, export_name))
             export_args = [
                 "export",
                 "--locked",  # Reject stale locks rather than rewriting them or omitting new dependencies
                 "--format",
-                "requirements.txt",
+                export_format,
                 "--no-emit-project",  # Don't include the project itself, only dependencies
                 "--no-default-groups",  # Exclude PEP 735 default groups (e.g. dev/test) from Lambda zips
                 # Install package bodies instead of editable .pth links, which break in Lambda zips.
                 "--no-editable",
-                "--output-file",
-                temp_requirements,
                 # We want to specify the version because `uv export` might default to using a different one
                 # This is important for dependencies that use different versions depending on python version
                 "--python",
                 python_version,
             ]
+            export_dir = project_dir
+            if export_format == "pylock.toml":
+                # Without an output filename, UV versions resolve paths against
+                # either the workspace or the working directory. Make those agree
+                # while selecting the requested project or workspace member.
+                if workspace_dir is None:
+                    workspace_dir = self._resolve_workspace_dir(project_dir)
+                export_dir = workspace_dir
+                export_args.extend(["--project", os.path.abspath(project_dir)])
+            else:
+                export_args.extend(["--output-file", temp_requirements])
             export_args.extend(config.to_export_args())
             export_args.extend(self._lock_export_options(lock_path))
             export_args.extend(config.cache_args())
 
-            rc, stdout, stderr = self._uv_runner._uv.run_uv_command(export_args, cwd=project_dir)
+            rc, stdout, stderr = self._uv_runner._uv.run_uv_command(export_args, cwd=export_dir)
             if rc != 0:
                 raise LockFileError(reason=f"Failed to export lock file: {stderr}")
 
@@ -628,6 +662,8 @@ class PythonUvDependencyBuilder:
             # are relative to the workspace root.
             if workspace_dir is None:
                 workspace_dir = self._resolve_workspace_dir(project_dir)
+            if export_format == "pylock.toml":
+                self._write_pylock(stdout, temp_requirements, workspace_dir)
 
             # Install with platform targeting
             self._uv_runner.install_requirements(
