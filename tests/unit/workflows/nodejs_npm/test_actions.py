@@ -396,6 +396,15 @@ class TestNodejsNpmLinkDependencyClosureAction(TestCase):
 
         self.assertEqual(self._linked(), {"@mono/shared"})
 
+    def test_filters_nested_packages_even_when_the_parent_comes_later(self):
+        nested = self._package("node_modules/dep/node_modules/child", "child")
+        sibling = self._package("node_modules/dep-extra", "dep-extra")
+        parent = self._package("node_modules/dep", "dep")
+
+        result = self._action()._outermost_packages([nested, sibling, parent])
+
+        self.assertEqual(result, [os.path.realpath(sibling), os.path.realpath(parent)])
+
     def test_leaves_a_nested_copy_inside_the_dependency_that_pins_it(self):
         # hoisting a nested copy to the top level would shadow the top-level version for every caller
         self._package("endpoints/fn", "@mono/fn")
