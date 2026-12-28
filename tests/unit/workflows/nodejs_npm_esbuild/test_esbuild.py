@@ -7,6 +7,7 @@ from aws_lambda_builders.workflows.nodejs_npm_esbuild.esbuild import (
     SubprocessEsbuild,
     EsbuildExecutionError,
     EsbuildCommandBuilder,
+    EsbuildCommandError,
 )
 
 
@@ -259,3 +260,9 @@ class TestEsbuildCommandBuilder(TestCase):
     )
     def test_convert_snake_case_to_kebab_case(self, field, expected):
         self.assertEqual(EsbuildCommandBuilder._convert_snake_to_kebab_case(field), expected)
+
+
+class TestEsbuildConfigType(TestCase):
+    def test_unsupported_type_message_includes_value(self):
+        with self.assertRaisesRegex(EsbuildCommandError, "type of the configuration: 1"):
+            EsbuildCommandBuilder._get_config_type_callback(None, 1)
