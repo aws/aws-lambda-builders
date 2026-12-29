@@ -23,37 +23,33 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
     TEST_DATA_FOLDER = os.path.join(os.path.dirname(__file__), "testdata")
     SUPPORTED_RUNTIMES = [(runtime,) for runtime in NODEJS_RUNTIMES]
 
+    @classmethod
+    def setUpClass(cls):
+        # Install once per worker, outside the fixtures copied for in-source builds.
+        esbuild_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, esbuild_dir)
+        shutil.copytree(os.path.join(cls.TEST_DATA_FOLDER, "esbuild-binary"), esbuild_dir, dirs_exist_ok=True)
+        npm = SubprocessNpm(OSUtils())
+        npm.run(["ci"], cwd=esbuild_dir)
+        cls.binpath = Path(npm.run(["root"], cwd=esbuild_dir), ".bin")
+
     def setUp(self):
-        self.source_dir = os.path.join(self.TEST_DATA_FOLDER, "with-deps-esbuild")
         self.artifacts_dir = tempfile.mkdtemp()
         self.scratch_dir = tempfile.mkdtemp()
         self.dependencies_dir = tempfile.mkdtemp()
-        self.no_deps = os.path.join(self.TEST_DATA_FOLDER, "no-deps-esbuild")
         self.builder = LambdaBuilder(language="nodejs", dependency_manager="npm-esbuild", application_framework=None)
-        self.osutils = OSUtils()
-        self._set_esbuild_binary_path()
 
-        # use this so tests don't modify actual testdata, and we can parallelize
+        # In-source builds must not share node_modules with other tests.
         self.temp_dir = tempfile.mkdtemp()
         self.temp_testdata_dir = os.path.join(self.temp_dir, "testdata")
-        shutil.copytree(self.TEST_DATA_FOLDER, self.temp_testdata_dir)
-
-    def _set_esbuild_binary_path(self):
-        npm = SubprocessNpm(self.osutils)
-        esbuild_dir = os.path.join(self.TEST_DATA_FOLDER, "esbuild-binary")
-        npm.run(["install"], cwd=esbuild_dir)
-        self.root_path = npm.run(["root"], cwd=esbuild_dir)
-        self.binpath = Path(self.root_path, ".bin")
+        shutil.copytree(self.TEST_DATA_FOLDER, self.temp_testdata_dir, ignore=shutil.ignore_patterns("esbuild-binary"))
+        self.source_dir = os.path.join(self.temp_testdata_dir, "with-deps-esbuild")
 
     def tearDown(self):
         shutil.rmtree(self.artifacts_dir)
         shutil.rmtree(self.scratch_dir)
+        shutil.rmtree(self.dependencies_dir)
         shutil.rmtree(self.temp_dir)
-
-        # clean up dependencies that were installed in source dir
-        source_dependencies = os.path.join(self.source_dir, "node_modules")
-        if os.path.exists(source_dependencies):
-            shutil.rmtree(source_dependencies)
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_javascript_project_with_dependencies(self, runtime):
@@ -181,12 +177,6 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         source_dir = os.path.join(self.TEST_DATA_FOLDER, "no-package-esbuild")
         options = {"entry_points": ["included"]}
 
-        osutils = OSUtils()
-        npm = SubprocessNpm(osutils)
-        esbuild_dir = os.path.join(self.TEST_DATA_FOLDER, "esbuild-binary")
-        npm.run(["install"], cwd=esbuild_dir)
-        binpath = Path(npm.run(["root"], cwd=esbuild_dir), ".bin")
-
         self.builder.build(
             source_dir,
             self.artifacts_dir,
@@ -195,7 +185,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
             runtime=runtime,
             options=options,
             experimental_flags=[],
-            executable_search_paths=[binpath],
+            executable_search_paths=[self.binpath],
         )
 
         expected_files = {"included.js"}
@@ -207,12 +197,6 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         source_dir = os.path.join(self.TEST_DATA_FOLDER, "with-deps-no-node_modules")
         options = {"entry_points": ["included.js"]}
 
-        osutils = OSUtils()
-        npm = SubprocessNpm(osutils)
-        esbuild_dir = os.path.join(self.TEST_DATA_FOLDER, "esbuild-binary")
-        npm.run(["install"], cwd=esbuild_dir)
-        binpath = Path(npm.run(["root"], cwd=esbuild_dir), ".bin")
-
         self.builder.build(
             source_dir,
             self.artifacts_dir,
@@ -223,7 +207,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
             dependencies_dir=self.dependencies_dir,
             download_dependencies=False,
             experimental_flags=[],
-            executable_search_paths=[binpath],
+            executable_search_paths=[self.binpath],
         )
 
         expected_files = {"included.js"}
@@ -475,7 +459,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_esbuild_can_build_in_source_with_local_dependency(self, runtime):
-        self.source_dir = os.path.join(self.TEST_DATA_FOLDER, "with-local-dependency")
+        self.source_dir = os.path.join(self.temp_testdata_dir, "with-local-dependency")
 
         options = {"entry_points": ["included.js"]}
 
