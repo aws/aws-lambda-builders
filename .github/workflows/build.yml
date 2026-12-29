@@ -84,7 +84,7 @@ jobs:
     name: ${{ matrix.os }} / ${{ matrix.python }} / node ${{ matrix.nodejs }} / npm ${{ matrix.npm }}.x
     if: github.repository_owner == 'aws'
     runs-on: ${{ matrix.os }}
-    strategy:
+    strategy: &node-strategy
       fail-fast: false
       matrix:
         os:
@@ -115,9 +115,20 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.nodejs }}
-      - if: ${{ matrix.npm }}
-        run: npm install -g npm@${{ matrix.npm }}
-      - run: npm --version
+      # Use npm's local CLI launcher directly instead of resolving the global prefix on each call.
+      - &install-npm
+        name: Install npm ${{ matrix.npm }}
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ci-npm" --no-save --no-fund --no-package-lock npm@${{ matrix.npm }}
+          echo "$RUNNER_TEMP/ci-npm/node_modules/.bin" >> "$GITHUB_PATH"
+      - &verify-npm
+        name: Verify npm version
+        shell: bash
+        run: |
+          version=$(npm --version)
+          echo "$version"
+          [[ "${version%%.*}" == "${{ matrix.npm }}" ]]
       - &setup-uv
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
@@ -127,38 +138,20 @@ jobs:
         env:
           LAMBDA_BUILDERS_DEV: "1"
         run: uv pip install --system -e ".[dev]"
-      - run: pytest -vv -n 4 tests/integration/workflows/nodejs_npm
-        env:
+      # Run the shared-project tests alongside esbuild to balance the two identical matrices.
+      - name: Test npm builds
+        env: &node-test-env
+          SHARED_PROJECT_TESTS: tests/integration/workflows/nodejs_npm/test_nodejs_npm.py::TestNodejsNpmPrepareSharedProject
           NPM_CONFIG_PREFER_OFFLINE: "true"
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+        shell: bash
+        run: pytest -vv -n 4 tests/integration/workflows/nodejs_npm --deselect="$SHARED_PROJECT_TESTS"
 
   node-esbuild-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / esbuild / node ${{ matrix.nodejs }} / npm ${{ matrix.npm }}.x
     if: github.repository_owner == 'aws'
     runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-        python:
-          - "3.13"
-        npm:
-          - 8
-          - 9
-          - 10
-          - 11
-        nodejs:
-          - 20
-          - 22
-          - 24
-          - 26
-        exclude:
-          # Node 22.22.2 ships broken npm missing promise-retry, preventing
-          # upgrade to npm 11. See: https://github.com/npm/cli/issues/9151
-          - nodejs: 22
-            npm: 11
+    strategy: *node-strategy
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -167,15 +160,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version:  ${{ matrix.nodejs }}
-      - if: ${{ matrix.npm }}
-        run: npm install -g npm@${{ matrix.npm }}
-      - run: npm --version
+      - *install-npm
+      - *verify-npm
       - *setup-uv
       - *install-test-deps
-      - run: pytest -vv -n 4 tests/integration/workflows/nodejs_npm_esbuild
-        env:
-          NPM_CONFIG_PREFER_OFFLINE: "true"
-          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+      - name: Test esbuild and shared npm projects
+        env: *node-test-env
+        shell: bash
+        run: pytest -vv -n 4 tests/integration/workflows/nodejs_npm_esbuild "$SHARED_PROJECT_TESTS"
 
   golang-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / golang
@@ -447,12 +439,20 @@ jobs:
             echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> $GITHUB_PATH
           fi
         if: matrix.os == 'ubuntu-latest'
-      - name: rustup toolchain install ${{ matrix.rust }}
-        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update
-      - run: rustup default ${{ matrix.rust }}
       - *setup-uv
-      - name: Install Cargo Lambda
-        run: uv pip install --system "cargo-lambda==$CARGO_LAMBDA_VERSION"
+      - name: Install Rust targets and Cargo Lambda in parallel
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update \
+            --target x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu &
+          rust_pid=$!
+          # pip unpacks the bundled Zig wheel faster on Windows.
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            python -m pip install --disable-pip-version-check --no-cache-dir "cargo-lambda==$CARGO_LAMBDA_VERSION"
+          else
+            uv pip install --system "cargo-lambda==$CARGO_LAMBDA_VERSION"
+          fi
+          wait "$rust_pid"
+          rustup default ${{ matrix.rust }}
       - *install-test-deps
       - run: pytest -vv tests/integration/workflows/rust_cargo
         env:
