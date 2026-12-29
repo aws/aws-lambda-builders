@@ -221,8 +221,8 @@ jobs:
     if: github.repository_owner == 'aws'
     runs-on: ${{ matrix.os }}
     env:
-      # Reuse the JVM between builds without watching the tests' temporary directories.
-      GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+      # Reuse the JVM on Linux. On Windows the Gradle tests hang with the daemon enabled.
+      GRADLE_OPTS: ${{ matrix.os == 'windows-latest' && '-Dorg.gradle.daemon=false' || '-Dorg.gradle.vfs.watch=false' }}
     strategy:
       fail-fast: false
       matrix:
