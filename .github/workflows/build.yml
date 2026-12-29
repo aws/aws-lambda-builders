@@ -118,10 +118,19 @@ jobs:
       - if: ${{ matrix.npm }}
         run: npm install -g npm@${{ matrix.npm }}
       - run: npm --version
-      - run: make init
+      - &setup-uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          enable-cache: false
+      - &install-test-deps
+        name: Install integration test dependencies
+        env:
+          LAMBDA_BUILDERS_DEV: "1"
+        run: uv pip install --system -e ".[dev]"
       - run: pytest -vv -n 4 tests/integration/workflows/nodejs_npm
         env:
           NPM_CONFIG_PREFER_OFFLINE: "true"
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
 
   node-esbuild-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / esbuild / node ${{ matrix.nodejs }} / npm ${{ matrix.npm }}.x
@@ -161,10 +170,12 @@ jobs:
       - if: ${{ matrix.npm }}
         run: npm install -g npm@${{ matrix.npm }}
       - run: npm --version
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv -n 4 tests/integration/workflows/nodejs_npm_esbuild
         env:
           NPM_CONFIG_PREFER_OFFLINE: "true"
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
 
   golang-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / golang
@@ -186,7 +197,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '^1.16'
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/go_modules
 
   java-maven-integration:
@@ -213,8 +225,12 @@ jobs:
         with:
           distribution: 'corretto'
           java-version: ${{ matrix.java }}
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/java_maven
+        env:
+          # Maven starts a short-lived JVM for every build and dependency copy.
+          MAVEN_OPTS: -XX:TieredStopAtLevel=1
 
   java-gradle-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / java gradle / java ${{ matrix.java }}
@@ -222,7 +238,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # Reuse the JVM on Linux. On Windows the Gradle tests hang with the daemon enabled.
-      GRADLE_OPTS: ${{ matrix.os == 'windows-latest' && '-Dorg.gradle.daemon=false' || '-Dorg.gradle.vfs.watch=false' }}
+      GRADLE_OPTS: ${{ matrix.os == 'windows-latest' && '-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1' || '-Dorg.gradle.vfs.watch=false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -243,8 +259,13 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: ${{ matrix.java }}
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/java_gradle
+        env:
+          # Keep layer publishers on one worker. The Linux daemon already reuses a warm JVM.
+          PYTEST_ADDOPTS: ${{ matrix.os == 'windows-latest' && '-n 3 --dist=loadgroup' || '' }}
+          JAVA_TOOL_OPTIONS: ${{ matrix.os == 'windows-latest' && '-XX:TieredStopAtLevel=1' || '' }}
 
   custom-make-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / custom make
@@ -263,7 +284,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/custom_make
 
   python-pip-integration:
@@ -292,7 +314,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install --upgrade setuptools
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/python_pip
 
   python-uv-integration:
@@ -326,8 +349,8 @@ jobs:
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           enable-cache: true
-      - run: make init
-      - run: pytest -vv tests/integration/workflows/python_uv
+      - *install-test-deps
+      - run: pytest -vv -n 2 tests/integration/workflows/python_uv
 
   ruby-integration:
     name: ${{ matrix.os }} / ${{ matrix.python }} / ruby ${{ matrix.ruby }}
@@ -352,7 +375,8 @@ jobs:
       - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1
         with:
           ruby-version: ${{ matrix.ruby }}
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/ruby_bundler
         env:
           BUNDLE_GLOBAL_GEM_CACHE: "true"
@@ -381,7 +405,8 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ matrix.dotnet }}
-      - run: make init
+      - *setup-uv
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/dotnet_clipackage
 
   rust-cargo-lambda-integration:
@@ -392,6 +417,8 @@ jobs:
       # 1.9.2 bundles cargo-zigbuild 0.23.0, which drops the -Wl,--fix-cortex-a53-843419 that
       # rustc now passes for aarch64 and zig rejects. 0.15.0 bundled 0.14.1, which did not.
       CARGO_LAMBDA_VERSION: 1.9.2
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
     defaults:
       run:
         shell: bash
@@ -423,17 +450,11 @@ jobs:
       - name: rustup toolchain install ${{ matrix.rust }}
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update
       - run: rustup default ${{ matrix.rust }}
-      - run: |
-          : disable incremental compilation
-          echo CARGO_INCREMENTAL=0 >> $GITHUB_ENV
-      - run: |
-          : enable colors in Cargo output
-          echo CARGO_TERM_COLOR=always >> $GITHUB_ENV
-
-      # Install and configure Cargo Lambda
+      - *setup-uv
       - name: Install Cargo Lambda
-        run: pip install cargo-lambda==$CARGO_LAMBDA_VERSION
-      - run: echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - run: make init
+        run: uv pip install --system "cargo-lambda==$CARGO_LAMBDA_VERSION"
+      - *install-test-deps
       - run: pytest -vv tests/integration/workflows/rust_cargo
+        env:
+          # Reuse compiled dependencies while each test removes its own final target directory.
+          CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/cargo-build
