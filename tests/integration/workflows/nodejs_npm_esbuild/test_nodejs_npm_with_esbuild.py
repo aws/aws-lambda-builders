@@ -3,7 +3,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-from functools import cached_property
 from pathlib import Path
 from unittest import TestCase
 
@@ -13,6 +12,7 @@ from aws_lambda_builders.supported_runtimes import NODEJS_RUNTIMES
 from aws_lambda_builders.workflows.nodejs_npm.npm import SubprocessNpm
 from aws_lambda_builders.workflows.nodejs_npm.utils import OSUtils
 from aws_lambda_builders.workflows.nodejs_npm_esbuild.esbuild import EsbuildExecutionError
+from tests.integration.workflows.common_test_utils import copy_test_project
 from parameterized import parameterized
 
 
@@ -39,15 +39,6 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         self.scratch_dir = tempfile.mkdtemp()
         self.dependencies_dir = tempfile.mkdtemp()
         self.builder = LambdaBuilder(language="nodejs", dependency_manager="npm-esbuild", application_framework=None)
-
-    @cached_property
-    def temp_testdata_dir(self):
-        # Only in-source builds need a writable copy of the fixtures.
-        temp_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, temp_dir)
-        return shutil.copytree(
-            self.TEST_DATA_FOLDER, os.path.join(temp_dir, "testdata"), ignore=shutil.ignore_patterns("esbuild-binary")
-        )
 
     def tearDown(self):
         shutil.rmtree(self.artifacts_dir)
@@ -436,7 +427,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_esbuild_can_build_in_source(self, runtime):
-        source_dir = os.path.join(self.temp_testdata_dir, "with-deps-esbuild")
+        source_dir = copy_test_project(self, "with-deps-esbuild")
         options = {"entry_points": ["included.js"]}
 
         self.builder.build(
@@ -463,7 +454,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_esbuild_can_build_in_source_with_local_dependency(self, runtime):
-        source_dir = os.path.join(self.temp_testdata_dir, "with-local-dependency")
+        source_dir = copy_test_project(self, "with-local-dependency", "no-deps-esbuild")
 
         options = {"entry_points": ["included.js"]}
 
@@ -494,7 +485,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         # npm workspaces keep one lockfile at the monorepo root rather than next to each function. This one pins
         # minimal-request-promise to 1.3.0 while the function's manifest allows ^1.3.0, so a build that ignored
         # the lockfile would silently upgrade the dependency in the developer's own source tree.
-        monorepo_dir = os.path.join(self.temp_testdata_dir, "workspaces-monorepo")
+        monorepo_dir = copy_test_project(self, "workspaces-monorepo")
         source_dir = os.path.join(monorepo_dir, "packages", "fn")
         lockfile_path = os.path.join(monorepo_dir, "package-lock.json")
         with open(lockfile_path, "rb") as lockfile:
@@ -649,7 +640,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_typescript_projects_with_external_manifest_and_local_depends(self, runtime):
-        base_dir = os.path.join(self.temp_testdata_dir, "esbuild-manifest-outside-root-with-local-depends")
+        base_dir = copy_test_project(self, "esbuild-manifest-outside-root-with-local-depends", "with-deps-esbuild")
         source_dir = os.path.join(base_dir, "src")
 
         options = {"entry_points": ["included.ts"]}
@@ -689,7 +680,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         # how sam build uses prepare_shared_project for a monorepo of esbuild functions:
         # one install at the workspace root, then every member bundles with
         # download_dependencies=False and no dependencies_dir, resolving from the source tree
-        monorepo_dir = os.path.join(self.temp_testdata_dir, "workspaces-monorepo")
+        monorepo_dir = copy_test_project(self, "workspaces-monorepo")
         source_dir = os.path.join(monorepo_dir, "packages", "fn")
 
         self.builder.prepare_shared_project(monorepo_dir, experimental_flags=["experimentalNodejsMonorepo"])
