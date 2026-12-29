@@ -9,7 +9,7 @@
   "author": "",
   "license": "APACHE2.0",
   "dependencies": {
-    "axios": "*",
+    "debug": "4.4.3",
     "local-dependency": "file:../../npm-deps"
   }
 }

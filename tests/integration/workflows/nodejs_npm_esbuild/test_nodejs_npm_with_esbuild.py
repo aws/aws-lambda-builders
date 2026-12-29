@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from functools import cached_property
 from pathlib import Path
 from unittest import TestCase
 
@@ -39,17 +40,19 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         self.dependencies_dir = tempfile.mkdtemp()
         self.builder = LambdaBuilder(language="nodejs", dependency_manager="npm-esbuild", application_framework=None)
 
-        # In-source builds must not share node_modules with other tests.
-        self.temp_dir = tempfile.mkdtemp()
-        self.temp_testdata_dir = os.path.join(self.temp_dir, "testdata")
-        shutil.copytree(self.TEST_DATA_FOLDER, self.temp_testdata_dir, ignore=shutil.ignore_patterns("esbuild-binary"))
-        self.source_dir = os.path.join(self.temp_testdata_dir, "with-deps-esbuild")
+    @cached_property
+    def temp_testdata_dir(self):
+        # Only in-source builds need a writable copy of the fixtures.
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        return shutil.copytree(
+            self.TEST_DATA_FOLDER, os.path.join(temp_dir, "testdata"), ignore=shutil.ignore_patterns("esbuild-binary")
+        )
 
     def tearDown(self):
         shutil.rmtree(self.artifacts_dir)
         shutil.rmtree(self.scratch_dir)
         shutil.rmtree(self.dependencies_dir)
-        shutil.rmtree(self.temp_dir)
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_javascript_project_with_dependencies(self, runtime):
@@ -433,13 +436,14 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_esbuild_can_build_in_source(self, runtime):
+        source_dir = os.path.join(self.temp_testdata_dir, "with-deps-esbuild")
         options = {"entry_points": ["included.js"]}
 
         self.builder.build(
-            self.source_dir,
+            source_dir,
             self.artifacts_dir,
             self.scratch_dir,
-            os.path.join(self.source_dir, "package.json"),
+            os.path.join(source_dir, "package.json"),
             runtime=runtime,
             options=options,
             executable_search_paths=[self.binpath],
@@ -447,7 +451,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         )
 
         # dependencies installed in source folder
-        self.assertIn("node_modules", os.listdir(self.source_dir))
+        self.assertIn("node_modules", os.listdir(source_dir))
 
         # dependencies not in scratch
         self.assertNotIn("node_modules", os.listdir(self.scratch_dir))
@@ -459,15 +463,15 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_esbuild_can_build_in_source_with_local_dependency(self, runtime):
-        self.source_dir = os.path.join(self.temp_testdata_dir, "with-local-dependency")
+        source_dir = os.path.join(self.temp_testdata_dir, "with-local-dependency")
 
         options = {"entry_points": ["included.js"]}
 
         self.builder.build(
-            self.source_dir,
+            source_dir,
             self.artifacts_dir,
             self.scratch_dir,
-            os.path.join(self.source_dir, "package.json"),
+            os.path.join(source_dir, "package.json"),
             runtime=runtime,
             options=options,
             executable_search_paths=[self.binpath],
@@ -475,7 +479,7 @@ class TestNodejsNpmWorkflowWithEsbuild(TestCase):
         )
 
         # dependencies installed in source folder
-        self.assertIn("node_modules", os.listdir(self.source_dir))
+        self.assertIn("node_modules", os.listdir(source_dir))
 
         # dependencies not in scratch
         self.assertNotIn("node_modules", os.listdir(self.scratch_dir))

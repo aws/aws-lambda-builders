@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from functools import cached_property
 
 from unittest import TestCase, mock
 
@@ -48,20 +49,21 @@ class TestNodejsNpmWorkflow(TestCase):
         self.scratch_dir = tempfile.mkdtemp()
         self.dependencies_dir = tempfile.mkdtemp()
 
-        # use this so tests don't modify actual testdata, and we can parallelize
-        self.temp_dir = tempfile.mkdtemp()
-        self.temp_testdata_dir = os.path.join(self.temp_dir, "testdata")
-        shutil.copytree(self.TEST_DATA_FOLDER, self.temp_testdata_dir)
-
         self.no_deps = os.path.join(self.TEST_DATA_FOLDER, "no-deps")
 
         self.builder = LambdaBuilder(language="nodejs", dependency_manager="npm", application_framework=None)
+
+    @cached_property
+    def temp_testdata_dir(self):
+        # Only in-source builds need a writable copy of the fixtures.
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir)
+        return shutil.copytree(self.TEST_DATA_FOLDER, os.path.join(temp_dir, "testdata"))
 
     def tearDown(self):
         shutil.rmtree(self.artifacts_dir)
         shutil.rmtree(self.scratch_dir)
         shutil.rmtree(self.dependencies_dir)
-        shutil.rmtree(self.temp_dir)
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_without_dependencies(self, runtime):
@@ -928,7 +930,7 @@ class TestNodejsNpmWorkflow(TestCase):
         self.assertEqual(expected_files, output_files)
 
         # expected dependencies in artifact directory
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
         output_modules = set(os.listdir(os.path.join(self.artifacts_dir, "node_modules")))
         self.assertTrue(all(expected_module in output_modules for expected_module in expected_modules))
 
@@ -942,7 +944,7 @@ class TestNodejsNpmWorkflow(TestCase):
     ):
         base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root-with-local-dependency")
         source_dir = os.path.join(base_dir, "src")
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
 
         self.builder.build(
             source_dir,
@@ -1015,7 +1017,7 @@ class TestNodejsNpmWorkflow(TestCase):
         self.assertEqual(expected_files, output_files)
 
         # expected dependencies in dependencies directory
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
         output_modules = set(os.listdir(os.path.join(self.dependencies_dir, "node_modules")))
         self.assertTrue(all(expected_module in output_modules for expected_module in expected_modules))
 
@@ -1047,7 +1049,7 @@ class TestNodejsNpmWorkflow(TestCase):
         self.assertEqual(expected_files, output_files)
 
         # expected dependencies in dependencies directory
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
         dependencies_dir_modules = set(os.listdir(os.path.join(self.dependencies_dir, "node_modules")))
         self.assertTrue(all(expected_module in dependencies_dir_modules for expected_module in expected_modules))
 
