@@ -754,6 +754,29 @@ class TestExtractTarMembers(TestCase):
         self.assertEqual(extracted.read_bytes(), source.read_bytes())
         self.assertLess(extracted.stat().st_blocks * 512, size // 2)
 
+    def test_member_path_is_checked_after_joining_the_file_name(self):
+        # ntpath.join drops the directory when the file name starts with a drive letter (`D:x.txt`), which only
+        # shows when the file name is joined alone to its parent directory
+        real_join = os.path.join
+        outside = str(self.outside_dir / "x.txt")
+
+        def join(first, *parts):
+            # only where the member's file name is joined to its parent; the realpath port joins names too
+            frame = sys._getframe(1)
+            while frame.f_code.co_filename.endswith("mock.py"):
+                frame = frame.f_back
+            caller = frame.f_code.co_name
+            if parts == ("D:x.txt",) and caller in ("_extract_tar_member", "_member_path"):
+                return outside
+            return real_join(first, *parts)
+
+        for kind in ("file", "dir"):
+            with self.subTest(kind=kind), patch("os.path.join", side_effect=join):
+                with self.assertRaises(tarfile.ExtractError):
+                    self._extract((kind, "pkg/D:x.txt"))
+            self.assertFalse(os.path.exists(outside))
+            self._reset_unpack_dir()
+
     def test_extracts_package_style_gzip_archives(self):
         # what `npm pack` and setuptools sdists contain: a top directory, files, optional directory entries
         archives = {

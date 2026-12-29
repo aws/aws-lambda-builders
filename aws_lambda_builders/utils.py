@@ -426,7 +426,7 @@ def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -
     base = os.path.basename(name)
 
     if member.isdir():
-        path = parent if base in ("", os.curdir) else os.path.join(parent, base)
+        path = parent if base in ("", os.curdir) else _member_path(dest, parent, base, member)
         if not os.path.isdir(path):
             if os.path.lexists(path):
                 raise tarfile.ExtractError(f"Tar directory member {member.name!r} would replace a file")
@@ -435,7 +435,7 @@ def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -
 
     if base in ("", os.curdir):
         raise tarfile.ExtractError(f"Tar member {member.name!r} names a directory")
-    path = os.path.join(parent, base)
+    path = _member_path(dest, parent, base, member)
     os.makedirs(parent, exist_ok=True)
     if member.islnk() and _keep_listed_again(path, name, linkname, dest, mode, member.mtime, written):
         return None
@@ -507,6 +507,16 @@ def _is_extracted_file(path: str, target: str, written: Set[Tuple[int, int]]) ->
         return False
     same = (info.st_dev, info.st_ino) == (target_info.st_dev, target_info.st_ino)
     return same and stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in written
+
+
+def _member_path(dest: str, parent: str, base: str, member) -> str:
+    """Joins the member's file name to its real parent directory; the result must be inside dest"""
+    import tarfile
+
+    path = os.path.join(parent, base)
+    if not _is_within_directory(dest, path):
+        raise tarfile.ExtractError(f"Tar member {member.name!r} would be extracted outside {dest}")
+    return path
 
 
 def _keep_listed_again(
