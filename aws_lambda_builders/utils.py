@@ -300,7 +300,7 @@ def _realpath_allow_missing(path: str) -> str:
     seen: Dict[str, Optional[str]] = {}
 
     def join_real(path: str, rest: str) -> str:
-        # CPython 3.12.14 posixpath._joinrealpath with strict=ALLOW_MISSING, for an absolute str path
+        # posixpath._joinrealpath with strict=ALLOW_MISSING, for an absolute str path
         if rest.startswith("/"):
             path, rest = "/", rest[1:]
         for name in rest.split("/"):
@@ -354,7 +354,7 @@ def _filtered_tar_member(member, dest: str) -> Tuple[str, Optional[int], Optiona
 
     name = member.name
     if ".." in name.replace(os.sep, "/").split("/"):
-        # the member goes where its name points lexically, as with tarfile 3.12.15+ (gh-155999)
+        # the member goes where its name points lexically, as in current tarfile
         name = os.path.normpath(name)
     if _is_absolute_tar_path(name):
         raise tarfile.ExtractError(f"Tar member {member.name!r} has an absolute path")
@@ -405,10 +405,13 @@ def _extract_tar_members(tar, unpack_dir: Union[str, os.PathLike]) -> None:
 
     for path, mtime in reversed(directories):
         if stat.S_ISDIR(os.lstat(path).st_mode):
-            if os.utime in os.supports_follow_symlinks:
-                os.utime(path, (mtime, mtime), follow_symlinks=False)
-            else:
-                os.utime(path, (mtime, mtime))
+            try:
+                if os.utime in os.supports_follow_symlinks:
+                    os.utime(path, (mtime, mtime), follow_symlinks=False)
+                else:
+                    os.utime(path, (mtime, mtime))
+            except OSError as ex:
+                LOG.debug("Could not change the time of %s: %s", path, ex)
 
 
 def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -> Optional[str]:
@@ -434,18 +437,19 @@ def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -
         raise tarfile.ExtractError(f"Tar member {member.name!r} names a directory")
     path = os.path.join(parent, base)
     os.makedirs(parent, exist_ok=True)
-    if member.islnk() and _is_extracted_file(path, os.path.join(dest, linkname), written):
-        # the member lists a file again (GNU tar does this for `tar c pkg pkg/a.txt`): keep it, set mode and time
-        _set_file_mode_and_time(path, mode, member.mtime)
+    if member.islnk() and _keep_listed_again(path, name, linkname, dest, mode, member.mtime, written):
         return None
     _remove_tar_member_path(path, member, written)
 
+    sparse = None
     if member.issym():
         if not _is_within_directory(dest, _realpath_allow_missing(os.path.join(parent, linkname))):
             # checked again from the real directory the link is created in
             raise tarfile.ExtractError(f"Tar member {member.name!r} links outside {dest}: {member.linkname!r}")
         try:
             os.symlink(linkname, path)
+            info = os.lstat(path)
+            written.add((info.st_dev, info.st_ino))
             return None
         except OSError as ex:
             # e.g. Windows without the symlink privilege: copy the target, as tarfile does, if it is a file of
@@ -463,8 +467,9 @@ def _extract_tar_member(tar, member, dest: str, written: Set[Tuple[int, int]]) -
             )
     else:
         data = tar.extractfile(member)
+        sparse = member.sparse
     with data:
-        written.add(_write_tar_file(path, data, mode, member.mtime))
+        written.add(_write_tar_file(path, data, mode, member.mtime, sparse, member.size))
     return None
 
 
@@ -482,11 +487,15 @@ def _symlink_target_copy(tar, name: str, parent: str, linkname: str, written: Se
 
 def _find_tar_file(tar, name: str):
     """The last regular file member of the archive named name (after normalization), or None"""
-    wanted = os.path.normpath(name)
-    for member in reversed(tar.getmembers()):
-        if member.isreg() and os.path.normpath(member.name) == wanted:
-            return member
-    return None
+    # the name index is built once per archive; a later member wins over an earlier one with the same name
+    index = getattr(tar, "_lb_regular_members", None)
+    if index is None:
+        index = {}
+        for member in tar.getmembers():
+            if member.isreg():
+                index[os.path.normpath(member.name)] = member
+        tar._lb_regular_members = index
+    return index.get(os.path.normpath(name))
 
 
 def _is_extracted_file(path: str, target: str, written: Set[Tuple[int, int]]) -> bool:
@@ -500,20 +509,57 @@ def _is_extracted_file(path: str, target: str, written: Set[Tuple[int, int]]) ->
     return same and stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in written
 
 
+def _keep_listed_again(
+    path: str, name: str, linkname: str, dest: str, mode: Optional[int], mtime: int, written: Set[Tuple[int, int]]
+) -> bool:
+    """
+    True if a hardlink member lists again what this archive already extracted at path (GNU tar does this for
+    `tar c pkg pkg/a.txt` and `tar c pkg pkg`): a file keeps its content and gets the mode and time, a symlink stays.
+    """
+    if _is_extracted_file(path, os.path.join(dest, linkname), written):
+        _set_file_mode_and_time(path, mode, mtime)
+        return True
+    return _is_extracted_symlink_listed_again(path, name, linkname, written)
+
+
+def _is_extracted_symlink_listed_again(path: str, name: str, linkname: str, written: Set[Tuple[int, int]]) -> bool:
+    """True if path is a symlink created from this archive and a hardlink member named name links to its own name"""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISLNK(info.st_mode)
+        and (info.st_dev, info.st_ino) in written
+        and os.path.normpath(linkname) == os.path.normpath(name)
+    )
+
+
 def _set_file_mode_and_time(path: str, mode: int, mtime: int) -> None:
     """Sets the mode and time of the regular file path, which is not a link, through a descriptor where possible"""
     fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        _set_mode_and_time(fd, path, mode, mtime)
+    finally:
+        os.close(fd)
+
+
+def _set_mode_and_time(fd: int, path: str, mode: int, mtime: int) -> None:
+    """Sets the mode and time of an open regular file; a failure is logged and ignored, as tarfile does"""
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, mode)
         else:
             os.chmod(path, mode)
+    except OSError as ex:
+        LOG.debug("Could not change the mode of %s: %s", path, ex)
+    try:
         if os.utime in os.supports_fd:
             os.utime(fd, (mtime, mtime))
         else:
             os.utime(path, (mtime, mtime))
-    finally:
-        os.close(fd)
+    except OSError as ex:
+        LOG.debug("Could not change the time of %s: %s", path, ex)
 
 
 def _open_extracted_file(path: str, written: Set[Tuple[int, int]]):
@@ -547,22 +593,30 @@ def _remove_tar_member_path(path: str, member, written: Set[Tuple[int, int]]) ->
     os.unlink(path)
 
 
-def _write_tar_file(path: str, data, mode: int, mtime: int) -> Tuple[int, int]:
-    """Creates the file path, which must not exist, with data's bytes, mode and mtime; returns (st_dev, st_ino)"""
+def _write_tar_file(path: str, data, mode: int, mtime: int, sparse=None, size: int = 0) -> Tuple[int, int]:
+    """
+    Creates the file path, which must not exist, with data's bytes, mode and mtime; returns (st_dev, st_ino).
+    For a sparse member (sparse: its (offset, size) data areas, size: its full size) only the data areas are
+    written, so the holes stay holes, as in tarfile.
+    """
+    import tarfile
+
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, 0o600)
     with open(fd, "wb") as out:
-        shutil.copyfileobj(data, out)
-        out.flush()
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
+        if sparse is None:
+            shutil.copyfileobj(data, out)
         else:
-            os.chmod(path, mode)
-        if os.utime in os.supports_fd:
-            os.utime(fd, (mtime, mtime))
+            for offset, length in sparse:
+                data.seek(offset)
+                out.seek(offset)
+                tarfile.copyfileobj(data, out, length)
+            out.seek(size)
+            out.truncate()
+        out.flush()
+        # the time is set here only where it can be set through the descriptor
+        _set_mode_and_time(fd, path, mode, mtime)
         info = os.fstat(fd)
-    if os.utime not in os.supports_fd:
-        os.utime(path, (mtime, mtime))
     return info.st_dev, info.st_ino
 
 

@@ -3,15 +3,17 @@ import os
 import platform
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from unittest import TestCase, skipIf
+from unittest.mock import patch, Mock, MagicMock
 
 from tests.testing_utils import read_link_without_junction_prefix
-from unittest.mock import patch, Mock, MagicMock
 
 from aws_lambda_builders import utils
 from aws_lambda_builders.utils import decode, which
@@ -688,6 +690,69 @@ class TestExtractTarMembers(TestCase):
         path = self.unpack_dir / "pkg" / "a.txt"
         self.assertEqual(path.read_bytes(), b"a")
         self.assertEqual(path.stat().st_mtime, 1222222222)
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_symlink_listed_twice_keeps_the_link(self):
+        # `tar czf x.tgz pkg pkg` stores the second entry of a symlink as a hardlink to its own name
+        self._extract(
+            ("dir", "pkg/", None, 0o755),
+            ("file", "pkg/a.txt", b"a"),
+            ("sym", "pkg/s", "a.txt"),
+            ("hard", "pkg/s", "pkg/s"),
+        )
+
+        link = self.unpack_dir / "pkg" / "s"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "a.txt")
+        self.assertEqual(link.read_bytes(), b"a")
+
+    @skipIf(SKIP_SYMLINKS, SKIP_SYMLINKS_REASON)
+    def test_hardlink_to_a_link_that_was_not_extracted_from_the_archive_is_rejected(self):
+        os.symlink("keep", str(self.unpack_dir / "s"))
+
+        with self.assertRaises(tarfile.ExtractError):
+            self._extract(("hard", "s", "s"))
+
+        self.assertEqual(self.keep.read_bytes(), b"s")
+
+    def test_mode_and_time_errors_do_not_stop_the_extraction(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch("os.utime", side_effect=PermissionError("utime")))
+            stack.enter_context(patch("os.chmod", side_effect=PermissionError("chmod")))
+            stack.enter_context(patch("os.fchmod", side_effect=PermissionError("fchmod"), create=True))
+            self._extract(
+                ("dir", "pkg/", None, 0o755),
+                ("file", "pkg/a.txt", b"a", 0o755),
+                ("hard", "pkg/a.txt", "pkg/a.txt", 0o755),
+            )
+
+        self.assertEqual((self.unpack_dir / "pkg" / "a.txt").read_bytes(), b"a")
+
+    @skipIf(not hasattr(os, "SEEK_HOLE") or platform.system() == "Darwin", "needs a file system with holes")
+    def test_sparse_file_keeps_its_holes(self):
+        size = 8 * 1024 * 1024
+        source = self.root / "sparse-source"
+        with open(source, "wb") as f:
+            f.write(b"head")
+            f.seek(size - 4)
+            f.write(b"tail")
+        if shutil.which("tar") is None:
+            self.skipTest("needs tar")
+
+        # a GNU sparse member made by tar itself
+        subprocess.run(
+            ["tar", "-C", str(self.root), "-S", "--format=gnu", "-cf", self.tar_path, "sparse-source"], check=True
+        )
+        with tarfile.open(self.tar_path) as tar:
+            if tar.getmember("sparse-source").sparse is None:
+                self.skipTest("tar did not store a sparse member")
+
+        utils.extract_tarfile(self.tar_path, self.unpack_dir)
+
+        extracted = self.unpack_dir / "sparse-source"
+        self.assertEqual(extracted.stat().st_size, size)
+        self.assertEqual(extracted.read_bytes(), source.read_bytes())
+        self.assertLess(extracted.stat().st_blocks * 512, size // 2)
 
     def test_extracts_package_style_gzip_archives(self):
         # what `npm pack` and setuptools sdists contain: a top directory, files, optional directory entries
