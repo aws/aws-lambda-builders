@@ -663,6 +663,7 @@ class PythonUvDependencyBuilder:
             lock_args = ["lock", "--no-progress"]
             if python_version:
                 lock_args.extend(["--python", python_version])
+            lock_args.extend(config.index_args())
             # uv lock also needs a writable cache, same as export and pip install.
             lock_args.extend(config.cache_args())
 
