@@ -5,6 +5,8 @@ Wrapper around calls to bundler through a subprocess.
 import logging
 from os import linesep
 
+from aws_lambda_builders.utils import decode
+
 LOG = logging.getLogger(__name__)
 
 """
@@ -67,8 +69,8 @@ class SubprocessBundler(object):
                     self.osutils.remove_directory(check_dir)
             else:
                 # Bundler can contain information in both stdout and stderr so we check and log both
-                err_str = err.decode("utf8").strip()
-                out_str = out.decode("utf8").strip()
+                err_str = decode(err)
+                out_str = decode(out)
                 if out_str and err_str:
                     message_out = f"{out_str}{linesep}{err_str}"
                     LOG.debug(f"Bundler output: {out_str}")
@@ -81,4 +83,4 @@ class SubprocessBundler(object):
                     LOG.debug(f"Bundler error: {err_str}")
                 raise BundlerExecutionError(message=message_out)
 
-        return out.decode("utf8").strip()
+        return decode(out)
