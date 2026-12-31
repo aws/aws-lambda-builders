@@ -601,6 +601,10 @@ class Package(object):
     @property
     def data_dir(self):
         # The directory format is {distribution}-{version}.data
+        if self.dist_type == "wheel":
+            # Use the escaped name from the wheel filename (PEP 427), e.g. foo_bar,
+            # not the PEP 503 normalized name (foo-bar) the wheel never uses.
+            return "%s-%s.data" % tuple(self.filename.split("-")[:2])
         return "%s-%s.data" % (self._name, self._version)
 
     def _normalize_name(self, name):
