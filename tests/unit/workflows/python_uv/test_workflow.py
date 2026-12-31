@@ -161,6 +161,7 @@ class TestPythonUvWorkflow(TestCase):
             "uv.lock.bak",
             ".vscode",
             ".idea",
+            ".vs",
         )
         self.assertEqual(self.workflow.EXCLUDED_FILES, expected_excluded_files)
 

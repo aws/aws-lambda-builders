@@ -109,6 +109,7 @@ class PythonUvWorkflow(BaseWorkflow):
         # Editors
         ".vscode",
         ".idea",
+        ".vs",
     )
 
     DEFAULT_BUILD_DIR = BuildDirectory.SCRATCH

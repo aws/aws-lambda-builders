@@ -24,7 +24,7 @@ class RubyBundlerWorkflow(BaseWorkflow):
 
     CAPABILITY = Capability(language="ruby", dependency_manager="bundler", application_framework=None)
 
-    EXCLUDED_FILES = (".aws-sam", ".git")
+    EXCLUDED_FILES = (".aws-sam", ".git", ".vs")
 
     DEFAULT_BUILD_DIR = BuildDirectory.ARTIFACTS
     BUILD_IN_SOURCE_SUPPORT = BuildInSourceSupport.NOT_SUPPORTED

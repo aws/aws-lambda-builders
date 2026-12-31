@@ -22,7 +22,7 @@ class CustomMakeWorkflow(BaseWorkflow):
 
     CAPABILITY = Capability(language="provided", dependency_manager=None, application_framework=None)
 
-    EXCLUDED_FILES = (".aws-sam", ".git")
+    EXCLUDED_FILES = (".aws-sam", ".git", ".vs")
 
     DEFAULT_BUILD_DIR = BuildDirectory.SCRATCH
     BUILD_IN_SOURCE_SUPPORT = BuildInSourceSupport.OPTIONALLY_SUPPORTED
