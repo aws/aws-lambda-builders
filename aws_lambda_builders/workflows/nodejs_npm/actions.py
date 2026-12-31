@@ -592,11 +592,15 @@ class NodejsNpmLinkDependencyClosureAction(BaseAction):
         excluded = {os.path.normcase(os.path.realpath(d)) for d in (self._project_root, self._install_dir)}
         candidates = [path for path in paths if os.path.normcase(path) not in excluded]
 
+        # Check only the path's ancestors instead of comparing every pair of packages.
+        package_dirs = {os.path.normcase(path) for path in candidates}
+
         def is_nested_in_another(path):
-            key = os.path.normcase(path)
-            return any(
-                key != os.path.normcase(other) and key.startswith(os.path.normcase(other) + os.sep)
-                for other in candidates
-            )
+            parent = os.path.normcase(path).rpartition(os.sep)[0]
+            while parent:
+                if parent in package_dirs:
+                    return True
+                parent = parent.rpartition(os.sep)[0]
+            return False
 
         return [path for path in candidates if not is_nested_in_another(path)]
