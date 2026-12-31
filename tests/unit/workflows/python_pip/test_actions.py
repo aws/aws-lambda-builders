@@ -16,7 +16,7 @@ from aws_lambda_builders.workflows.python_pip.actions import (
     PythonPipBuildAction,
 )
 from aws_lambda_builders.workflows.python_pip.exceptions import MissingPipError
-from aws_lambda_builders.workflows.python_pip.packager import PackagerError
+from aws_lambda_builders.workflows.python_pip.packager import MissingDependencyError, PackagerError
 
 
 class TestPythonPipBuildAction(TestCase):
@@ -73,11 +73,19 @@ class TestPythonPipBuildAction(TestCase):
             artifacts_dir_path="artifacts", scratch_dir_path="scratch_dir", requirements_path="manifest"
         )
 
+    @parameterized.expand(
+        [
+            ("other_packager_error", PackagerError("Pip failed"), False),
+            ("missing_dependency", MissingDependencyError(["native-package==1.0"]), True),
+        ]
+    )
     @patch("aws_lambda_builders.workflows.python_pip.actions.PythonPipDependencyBuilder")
     @patch("aws_lambda_builders.workflows.python_pip.actions.PythonPipBuildAction._find_runtime_with_pip")
-    def test_must_raise_exception_on_failure(self, find_runtime_mock, pip_dependency_builder_mock):
+    def test_must_raise_exception_on_failure(
+        self, name, error, expects_container_hint, find_runtime_mock, pip_dependency_builder_mock
+    ):
         builder_instance = pip_dependency_builder_mock.return_value
-        builder_instance.build_dependencies.side_effect = PackagerError()
+        builder_instance.build_dependencies.side_effect = error
         find_runtime_mock.return_value = (Mock(), Mock())
 
         action = PythonPipBuildAction(
@@ -89,8 +97,12 @@ class TestPythonPipBuildAction(TestCase):
             {"python": BinaryPath(resolver=Mock(), validator=Mock(), binary="python", binary_path=sys.executable)},
         )
 
-        with self.assertRaises(ActionFailedError):
+        with self.assertRaises(ActionFailedError) as raised:
             action.execute()
+
+        message = str(raised.exception)
+        self.assertIn(str(error), message)
+        self.assertEqual("sam build --use-container" in message, expects_container_hint)
 
     @patch("aws_lambda_builders.workflows.python_pip.actions.PythonPipDependencyBuilder")
     @patch("aws_lambda_builders.workflows.python_pip.actions.PythonPipBuildAction._find_runtime_with_pip")

@@ -13,6 +13,7 @@ from aws_lambda_builders.exceptions import MisMatchRuntimeError, RuntimeValidato
 from aws_lambda_builders.workflows.python_pip.exceptions import MissingPipError
 from aws_lambda_builders.workflows.python_pip.packager import (
     DependencyBuilder,
+    MissingDependencyError,
     PackagerError,
     PipRunner,
     PythonPipDependencyBuilder,
@@ -76,6 +77,12 @@ class PythonPipBuildAction(BaseAction):
                 scratch_dir_path=self.scratch_dir,
                 requirements_path=self.manifest_path,
             )
+        except MissingDependencyError as ex:
+            raise ActionFailedError(
+                f"{ex}\n"
+                "If these dependencies require native compilation, build them in a Lambda-compatible Linux "
+                "environment. With the AWS SAM CLI, try 'sam build --use-container'."
+            ) from ex
         except PackagerError as ex:
             raise ActionFailedError(str(ex))
 
