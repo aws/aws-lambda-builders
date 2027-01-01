@@ -178,7 +178,7 @@ class EsbuildCommandBuilder:
             return self._create_str_config
         elif isinstance(config_value, list):
             return self._create_list_config
-        raise EsbuildCommandError("Failed to determine the type of the configuration: %s", config_value)
+        raise EsbuildCommandError("Failed to determine the type of the configuration: %s" % (config_value,))
 
     def _create_boolean_config(self, config_key: str, config_value: bool) -> List[str]:
         """
