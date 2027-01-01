@@ -102,6 +102,38 @@ class TestJavaGradle(TestCase):
 
         self.assertTrue(does_folder_contain_all_files(self.artifacts_dir, expected_files))
 
+    def test_build_single_build_excludes_non_jar_archives(self):
+        base_source_dir = join(self.SINGLE_BUILD_TEST_DATA_DIR, self.runtime, "with-deps")
+        temp_project_root = tempfile.mkdtemp()
+        try:
+            source_dir = join(temp_project_root, "with-deps-extra-archive")
+            shutil.copytree(base_source_dir, source_dir)
+            manifest_path = join(source_dir, "build.gradle")
+            with open(manifest_path, "a", encoding="utf-8") as build_file:
+                build_file.write(
+                    "\n\n"
+                    "task extraArchive(type: Zip) {\n"
+                    "    from 'src/main/java'\n"
+                    "}\n\n"
+                    "artifacts {\n"
+                    "    archives extraArchive\n"
+                    "}\n\n"
+                    "build.dependsOn extraArchive\n"
+                )
+            self.builder.build(
+                source_dir,
+                self.artifacts_dir,
+                self.scratch_dir,
+                manifest_path,
+                runtime=self.runtime,
+            )
+            expected_files = [join("aws", "lambdabuilders", "Main.class"), join("lib", "annotations-2.1.0.jar")]
+
+            self.assertTrue(does_folder_contain_all_files(self.artifacts_dir, expected_files))
+            self.assertFalse(os.path.exists(join(self.artifacts_dir, "aws", "lambdabuilders", "Main.java")))
+        finally:
+            shutil.rmtree(temp_project_root, ignore_errors=True)
+
     def test_build_multi_build_with_deps_lambda1(self):
         parent_dir = join(self.MULTI_BUILD_TEST_DATA_DIR, self.runtime, "with-deps")
         manifest_path = join(parent_dir, "lambda1", "build.gradle")
