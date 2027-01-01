@@ -16,6 +16,7 @@ from aws_lambda_builders.supported_runtimes import NODEJS_RUNTIMES
 from aws_lambda_builders.workflows.nodejs_npm.lockfile_closure import production_closure
 from aws_lambda_builders.workflows.nodejs_npm.npm import SubprocessNpm
 from aws_lambda_builders.workflows.nodejs_npm.utils import EXPERIMENTAL_FLAG_NODEJS_MONOREPO, OSUtils
+from tests.integration.workflows.common_test_utils import copy_test_project
 from tests.testing_utils import read_link_without_junction_prefix
 
 logger = logging.getLogger("aws_lambda_builders.workflows.nodejs_npm.workflow")
@@ -48,11 +49,6 @@ class TestNodejsNpmWorkflow(TestCase):
         self.scratch_dir = tempfile.mkdtemp()
         self.dependencies_dir = tempfile.mkdtemp()
 
-        # use this so tests don't modify actual testdata, and we can parallelize
-        self.temp_dir = tempfile.mkdtemp()
-        self.temp_testdata_dir = os.path.join(self.temp_dir, "testdata")
-        shutil.copytree(self.TEST_DATA_FOLDER, self.temp_testdata_dir)
-
         self.no_deps = os.path.join(self.TEST_DATA_FOLDER, "no-deps")
 
         self.builder = LambdaBuilder(language="nodejs", dependency_manager="npm", application_framework=None)
@@ -61,7 +57,6 @@ class TestNodejsNpmWorkflow(TestCase):
         shutil.rmtree(self.artifacts_dir)
         shutil.rmtree(self.scratch_dir)
         shutil.rmtree(self.dependencies_dir)
-        shutil.rmtree(self.temp_dir)
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_without_dependencies(self, runtime):
@@ -292,7 +287,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_build_in_source_with_download_dependencies(self, runtime):
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps")
+        source_dir = copy_test_project(self, "npm-deps")
 
         self.builder.build(
             source_dir,
@@ -323,7 +318,7 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_build_in_source_with_removed_dependencies_and_a_lockfile(self, runtime):
         # a project with a lockfile installs the locked versions, and still drops a dependency that was
         # removed from the manifest even though the lockfile it reads still lists it
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps-with-lockfile")
+        source_dir = copy_test_project(self, "npm-deps-with-lockfile")
         lockfile_path = os.path.join(source_dir, "package-lock.json")
         with open(lockfile_path, "rb") as lockfile:
             original_lockfile = lockfile.read()
@@ -354,7 +349,7 @@ class TestNodejsNpmWorkflow(TestCase):
             self.assertEqual(lockfile.read(), original_lockfile)
 
         shutil.copy2(
-            os.path.join(self.temp_testdata_dir, "no-deps", "package.json"),
+            os.path.join(self.no_deps, "package.json"),
             os.path.join(source_dir, "package.json"),
         )
 
@@ -379,7 +374,7 @@ class TestNodejsNpmWorkflow(TestCase):
         # is a different write path from reifying a version 2 or 3 lockfile directly. The locked versions
         # still have to win, and the developer's file still has to come back untouched - in its original
         # format, not migrated in place.
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps-with-v1-lockfile")
+        source_dir = copy_test_project(self, "npm-deps-with-v1-lockfile")
         lockfile_path = os.path.join(source_dir, "package-lock.json")
         with open(lockfile_path, "rb") as lockfile:
             original_lockfile = lockfile.read()
@@ -415,7 +410,7 @@ class TestNodejsNpmWorkflow(TestCase):
         # pruning has to hold either way. Parameterised rather than flagged on, because a single opted-in
         # case would stop covering the path this PR leaves alone, and a single opted-out case would leave
         # the new command's pruning unverified.
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps-with-lockfile")
+        source_dir = copy_test_project(self, "npm-deps-with-lockfile")
         source_node_modules = os.path.join(source_dir, "node_modules")
 
         # the developer's own install: the `ms` devDependency is present before the build. Go through
@@ -449,7 +444,7 @@ class TestNodejsNpmWorkflow(TestCase):
         # Reading a lockfile and passing --install-links used to be mutually exclusive here, because every
         # build-in-source install ran with --no-package-lock, so this combination needs pinning: the local
         # dependency has to land as a real directory, or the artifacts ship a symlink pointing outside them.
-        source_dir = os.path.join(self.temp_testdata_dir, "with-local-dependency-and-lockfile")
+        source_dir = copy_test_project(self, "with-local-dependency-and-lockfile", "npm-deps")
         lockfile_path = os.path.join(source_dir, "package-lock.json")
         with open(lockfile_path, "rb") as lockfile:
             original_lockfile = lockfile.read()
@@ -485,7 +480,7 @@ class TestNodejsNpmWorkflow(TestCase):
         # npm hoists a workspace package's dependencies to the monorepo root, so node_modules never
         # appears beside the function. This workflow ships node_modules rather than bundling it, so the
         # artifacts have to reach the directory npm actually used.
-        monorepo_dir = os.path.join(self.temp_testdata_dir, "workspaces-monorepo")
+        monorepo_dir = copy_test_project(self, "workspaces-monorepo")
         source_dir = os.path.join(monorepo_dir, "endpoints", "fn")
 
         # the developer's own install, at the monorepo root, which is how a workspaces project is set up
@@ -542,7 +537,7 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_the_lockfile_closure_agrees_with_npm_ls_on_a_real_install(self):
         # the property that lets the lockfile replace `npm ls`, and one a unit test cannot establish:
         # it would compare this code against a fixture written from this code
-        monorepo_dir = os.path.join(self.temp_testdata_dir, "workspaces-monorepo")
+        monorepo_dir = copy_test_project(self, "workspaces-monorepo")
         npm = SubprocessNpm(OSUtils())
         npm.run(["install", "--silent", "--no-audit", "--no-fund"], cwd=monorepo_dir)
 
@@ -563,7 +558,7 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_a_manifest_the_project_lockfile_has_not_recorded_still_reaches_the_artifacts(self):
         # `npm install --no-save` installs a newly declared dependency without writing
         # package-lock.json, so a closure read from that file would drop it
-        monorepo_dir = os.path.join(self.temp_testdata_dir, "workspaces-monorepo")
+        monorepo_dir = copy_test_project(self, "workspaces-monorepo")
         source_dir = os.path.join(monorepo_dir, "endpoints", "fn")
         npm = SubprocessNpm(OSUtils())
         npm.run(["install", "--silent", "--no-audit", "--no-fund"], cwd=monorepo_dir)
@@ -594,7 +589,7 @@ class TestNodejsNpmWorkflow(TestCase):
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_build_in_source_with_removed_dependencies(self, runtime):
         # run a build with default requirements and confirm dependencies are downloaded
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps")
+        source_dir = copy_test_project(self, "npm-deps")
 
         self.builder.build(
             source_dir,
@@ -613,8 +608,8 @@ class TestNodejsNpmWorkflow(TestCase):
 
         # update package.json with empty one and re-run the build then confirm node_modules are cleared up
         shutil.copy2(
-            os.path.join(self.temp_testdata_dir, "no-deps", "package.json"),
-            os.path.join(self.temp_testdata_dir, "npm-deps", "package.json"),
+            os.path.join(self.no_deps, "package.json"),
+            os.path.join(source_dir, "package.json"),
         )
 
         self.builder.build(
@@ -633,7 +628,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_build_in_source_with_download_dependencies_local_dependency(self, runtime):
-        source_dir = os.path.join(self.temp_testdata_dir, "with-local-dependency")
+        source_dir = copy_test_project(self, "with-local-dependency", "npm-deps")
 
         self.builder.build(
             source_dir,
@@ -662,7 +657,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_build_in_source_with_download_dependencies_and_dependencies_dir(self, runtime):
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps")
+        source_dir = copy_test_project(self, "npm-deps")
 
         self.builder.build(
             source_dir,
@@ -699,7 +694,7 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_build_in_source_with_download_dependencies_and_dependencies_dir_without_combine_dependencies(
         self, runtime
     ):
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps")
+        source_dir = copy_test_project(self, "npm-deps")
 
         self.builder.build(
             source_dir,
@@ -730,7 +725,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_build_in_source_reuse_saved_dependencies_dir(self, runtime):
-        source_dir = os.path.join(self.temp_testdata_dir, "npm-deps")
+        source_dir = copy_test_project(self, "npm-deps")
 
         # first build to save to dependencies_dir
         self.builder.build(
@@ -786,7 +781,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_with_manifest_outside_root(self, runtime):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root")
+        base_dir = os.path.join(self.TEST_DATA_FOLDER, "manifest-outside-root")
         source_dir = os.path.join(base_dir, "src")
 
         self.builder.build(
@@ -809,7 +804,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_with_manifest_outside_root_with_reuse_saved_dependencies_dir(self, runtime):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root")
+        base_dir = os.path.join(self.TEST_DATA_FOLDER, "manifest-outside-root")
         source_dir = os.path.join(base_dir, "src")
         expected_modules = {"minimal-request-promise"}
 
@@ -856,7 +851,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_with_manifest_outside_root_with_dependencies_dir_and_not_combine(self, runtime):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root")
+        base_dir = os.path.join(self.TEST_DATA_FOLDER, "manifest-outside-root")
         source_dir = os.path.join(base_dir, "src")
         expected_modules = {"minimal-request-promise"}
 
@@ -881,7 +876,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_with_manifest_outside_root_with_dependencies_dir_and_combine(self, runtime):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root")
+        base_dir = os.path.join(self.TEST_DATA_FOLDER, "manifest-outside-root")
         source_dir = os.path.join(base_dir, "src")
         expected_modules = {"minimal-request-promise"}
 
@@ -910,7 +905,7 @@ class TestNodejsNpmWorkflow(TestCase):
 
     @parameterized.expand(SUPPORTED_RUNTIMES)
     def test_builds_project_with_manifest_outside_root_and_local_dependencies(self, runtime):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root-with-local-dependency")
+        base_dir = copy_test_project(self, "manifest-outside-root-with-local-dependency", "npm-deps")
         source_dir = os.path.join(base_dir, "src")
 
         self.builder.build(
@@ -928,7 +923,7 @@ class TestNodejsNpmWorkflow(TestCase):
         self.assertEqual(expected_files, output_files)
 
         # expected dependencies in artifact directory
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
         output_modules = set(os.listdir(os.path.join(self.artifacts_dir, "node_modules")))
         self.assertTrue(all(expected_module in output_modules for expected_module in expected_modules))
 
@@ -940,9 +935,9 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_builds_project_with_manifest_outside_root_and_local_dependencies_with_reuse_saved_dependencies_dir(
         self, runtime
     ):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root-with-local-dependency")
+        base_dir = copy_test_project(self, "manifest-outside-root-with-local-dependency", "npm-deps")
         source_dir = os.path.join(base_dir, "src")
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
 
         self.builder.build(
             source_dir,
@@ -995,7 +990,7 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_builds_project_with_manifest_outside_root_and_local_dependencies_with_dependencies_dir_and_not_combine(
         self, runtime
     ):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root-with-local-dependency")
+        base_dir = copy_test_project(self, "manifest-outside-root-with-local-dependency", "npm-deps")
         source_dir = os.path.join(base_dir, "src")
 
         self.builder.build(
@@ -1015,7 +1010,7 @@ class TestNodejsNpmWorkflow(TestCase):
         self.assertEqual(expected_files, output_files)
 
         # expected dependencies in dependencies directory
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
         output_modules = set(os.listdir(os.path.join(self.dependencies_dir, "node_modules")))
         self.assertTrue(all(expected_module in output_modules for expected_module in expected_modules))
 
@@ -1027,7 +1022,7 @@ class TestNodejsNpmWorkflow(TestCase):
     def test_builds_project_with_manifest_outside_root_and_local_dependencies_with_dependencies_dir_and_combine(
         self, runtime
     ):
-        base_dir = os.path.join(self.temp_testdata_dir, "manifest-outside-root-with-local-dependency")
+        base_dir = copy_test_project(self, "manifest-outside-root-with-local-dependency", "npm-deps")
         source_dir = os.path.join(base_dir, "src")
 
         self.builder.build(
@@ -1047,7 +1042,7 @@ class TestNodejsNpmWorkflow(TestCase):
         self.assertEqual(expected_files, output_files)
 
         # expected dependencies in dependencies directory
-        expected_modules = {"minimal-request-promise", "local-dependency", "axios"}
+        expected_modules = {"minimal-request-promise", "local-dependency", "debug", "ms"}
         dependencies_dir_modules = set(os.listdir(os.path.join(self.dependencies_dir, "node_modules")))
         self.assertTrue(all(expected_module in dependencies_dir_modules for expected_module in expected_modules))
 
@@ -1124,16 +1119,12 @@ class TestNodejsNpmPrepareSharedProject(TestCase):
         self.fn_artifacts_dir = tempfile.mkdtemp()
         self.other_artifacts_dir = tempfile.mkdtemp()
 
-        # use this so tests don't modify actual testdata, and we can parallelize
-        self.temp_dir = tempfile.mkdtemp()
-        self.temp_testdata_dir = os.path.join(self.temp_dir, "testdata")
-        shutil.copytree(self.TEST_DATA_FOLDER, self.temp_testdata_dir)
-        self.monorepo_dir = os.path.join(self.temp_testdata_dir, "workspaces-monorepo")
+        self.monorepo_dir = copy_test_project(self, "workspaces-monorepo")
 
         self.builder = LambdaBuilder(language="nodejs", dependency_manager="npm", application_framework=None)
 
     def tearDown(self):
-        for directory in (self.scratch_dir, self.fn_artifacts_dir, self.other_artifacts_dir, self.temp_dir):
+        for directory in (self.scratch_dir, self.fn_artifacts_dir, self.other_artifacts_dir):
             shutil.rmtree(directory)
 
     def prepare_shared(self, project_root):
@@ -1331,7 +1322,7 @@ class TestNodejsNpmPrepareSharedProject(TestCase):
 
     def test_a_failing_install_raises_the_error_the_caller_falls_back_on(self):
         # broken-deps pins a version the registry does not have, so the real npm install fails
-        broken_dir = os.path.join(self.temp_testdata_dir, "broken-deps")
+        broken_dir = copy_test_project(self, "broken-deps")
 
         with self.assertRaises(SharedProjectPreparationError) as raised:
             self.prepare_shared(broken_dir)

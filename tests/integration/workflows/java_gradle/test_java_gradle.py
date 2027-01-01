@@ -7,6 +7,7 @@ from unittest import TestCase
 from pathlib import Path
 from os.path import join
 
+import pytest
 from parameterized import parameterized_class
 
 
@@ -213,6 +214,8 @@ class TestJavaGradle(TestCase):
         self.assertTrue(does_folder_contain_all_files(self.artifacts_dir, artifact_expected_files))
         self.assertTrue(does_folder_contain_all_files(self.dependencies_dir, dependencies_expected_files))
 
+    # All four runtime variants publish the same coordinates to the local Maven repository.
+    @pytest.mark.xdist_group("maven_local")
     def test_build_with_layers_and_scope(self):
         # first build layer and validate
         self.validate_layer_build()
