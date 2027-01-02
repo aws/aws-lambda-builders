@@ -734,6 +734,9 @@ class TestPythonUvWorkflow(TestCase):
             os.environ.pop("UV_COMPILE_BYTECODE", None)
             requirements = os.path.join(source_dir, "requirements.txt")
             pathlib.Path(requirements).write_text("six==1.16.0\n")
+            pathlib.Path(source_dir, "app.py").write_text("import six\n")
+            pathlib.Path(source_dir, "pkg").mkdir()
+            pathlib.Path(source_dir, "pkg", "mod.py").write_text("VALUE = 1\n")
             builder = LambdaBuilder(language="python", dependency_manager="uv", application_framework=None)
             runtime = f"python{sys.version_info.major}.{sys.version_info.minor}"
 
@@ -757,15 +760,17 @@ class TestPythonUvWorkflow(TestCase):
                 experimental_flags=self.experimental_flags,
                 options={"uv_compile_bytecode": True},
             )
-            pyc_files = list(pathlib.Path(compiled_dir, "__pycache__").glob("six.*.pyc"))
-            self.assertEqual(len(pyc_files), 1)
-            # PEP 552 flags word: 1 = hash-based, unchecked
-            self.assertEqual(int.from_bytes(pyc_files[0].read_bytes()[4:8], "little"), 1)
+            # The dependency, and the function's own source (top level and in a package)
+            for pycache, module in (("__pycache__", "six"), ("__pycache__", "app"), ("pkg/__pycache__", "mod")):
+                pyc_files = list(pathlib.Path(compiled_dir, pycache).glob(f"{module}.*.pyc"))
+                self.assertEqual(len(pyc_files), 1, module)
+                # PEP 552 flags word: 1 = hash-based, unchecked
+                self.assertEqual(int.from_bytes(pyc_files[0].read_bytes()[4:8], "little"), 1, module)
 
     @skipIf(which("uv") is None, "uv not available")
     def test_workflow_shows_uv_warnings(self):
         with tempfile.TemporaryDirectory() as source_dir:
-            # An unknown [tool.uv] key makes uv ignore every setting in the file; only a warning says so
+            # uv warns about an unknown [tool.uv] key; the build must show that warning
             pathlib.Path(source_dir, "pyproject.toml").write_text(
                 '[project]\nname = "warnapp"\nversion = "0.1.0"\nrequires-python = ">=3.9"\n'
                 'dependencies = ["six==1.16.0"]\n\n[tool.uv]\nbogus-key = true\n'
@@ -781,8 +786,8 @@ class TestPythonUvWorkflow(TestCase):
                 )
 
         warnings = [record.getMessage() for record in logs.records if "bogus-key" in record.getMessage()]
-        # uv repeats it on lock, export and install; the build shows it once
+        # uv repeats it on lock, export and install; the build shows it once. The wording is uv's and changes
+        # between uv releases, so only the prefix the packager adds is checked.
         self.assertEqual(len(warnings), 1, warnings)
-        self.assertTrue(warnings[0].startswith("uv warning: Failed to parse `pyproject.toml`"), warnings[0])
-        self.assertIn("unknown field `bogus-key`", warnings[0])
+        self.assertTrue(warnings[0].startswith("uv warning: "), warnings[0])
         self.assertIn("six.py", os.listdir(self.artifacts_dir))

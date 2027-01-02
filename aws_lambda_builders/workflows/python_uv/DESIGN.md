@@ -239,7 +239,7 @@ SAM CLI maps them from `Metadata.BuildProperties`.
 | `uv_extras` | `UvExtras` | list of str | `--extra <name>` per entry |
 | `uv_all_extras` | `UvAllExtras` | bool | `--all-extras` |
 | `uv_prune` | `UvPrune` | list of str | `--prune <name>` per entry: drops the package and any dependency only it needs |
-| `uv_compile_bytecode` | `UvCompileBytecode` | bool | none; after install, runs `compileall --invalidation-mode unchecked-hash` with the target Python (also for `requirements.txt` builds) |
+| `uv_compile_bytecode` | `UvCompileBytecode` | bool | none; runs `compileall --invalidation-mode unchecked-hash` with the target Python over the dependencies and the function's source (also for `requirements.txt` builds) |
 
 Default groups stay excluded (`--no-default-groups`); `uv_groups` adds groups on top of that.
 `uv_prune` is meant for packages the Lambda runtime already ships, such as `boto3`. The function then
@@ -258,7 +258,9 @@ timestamps in the deployment package. So the workflow always passes `--no-compil
 `uv pip install`, removes `UV_COMPILE_BYTECODE` from that command's environment (uv refuses the flag and
 the variable together), and, when bytecode is enabled, runs the target Python
 (`uv python find --no-project --no-python-downloads <version>`) as
-`python -m compileall -f -q --invalidation-mode unchecked-hash` over the install directory.
+`python -m compileall -f -q --invalidation-mode unchecked-hash` over the install directory. The function's
+own source is compiled the same way after it is copied into the artifacts directory, so it gets bytecode
+too, including when the build has no manifest.
 
 Bytecode is enabled by `uv_compile_bytecode: true`. When that option isn't given, a truthy
 `UV_COMPILE_BYTECODE` in the build environment enables it too, and the build logs that at INFO. Values are
@@ -275,16 +277,21 @@ to both steps; `[tool.uv.pip]` settings (`no-build`, `no-binary`, `only-binary`)
 environment variables apply to every uv call, except `UV_COMPILE_BYTECODE` (see Bytecode). The workflow's own flags always win: the target platform and
 Python version come from the function's architecture and runtime, default groups are excluded, and nothing
 is installed editable. In a uv workspace only the workspace root's `pyproject.toml` settings are used; a
-member's `[tool.uv]` and `[tool.uv.pip]` tables are ignored. An unknown key in either table makes uv ignore
-every setting in that file. The build log shows uv's warning about it (the workflow logs every `warning:`
-that uv prints, once per build), so check the key names against uv's settings reference.
+member's `[tool.uv]` and `[tool.uv.pip]` tables are ignored. uv warns about an unknown key in either table,
+and what it ignores depends on the uv version. uv 0.11.23 reports that settings discovery failed for that file
+and then does not apply its resolver and installer options, such as `resolution`; `constraint-dependencies` and
+`override-dependencies` still apply. uv 0.13.15 ignores only the unknown key; `resolution`,
+`constraint-dependencies` and `override-dependencies` all still apply. The build log shows uv's warning about it
+(the workflow logs every `warning:` that uv prints, once per build), so check the key names against uv's settings
+reference.
 
 ### uv warnings
 
 Every `warning:` block uv prints is logged at WARNING, once per build. Some are harmless, such as
 "Failed to hardlink files; falling back to full copy" when the cache and the target are on
 different file systems. The one to act on is an unknown key in `[tool.uv]` (or `[tool.uv.pip]`):
-uv then ignores every setting in that file.
+depending on the uv version, uv either stops applying that file's resolver and installer options or ignores only
+that key (see Settings from pyproject.toml).
 
 ### Caching
 

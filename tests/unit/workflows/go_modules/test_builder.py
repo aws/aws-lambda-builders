@@ -102,3 +102,30 @@ class TestGoBuilder(TestCase):
             stderr="PIPE",
             stdout="PIPE",
         )
+
+    def test_does_not_build_from_handler_directory_outside_source_dir(self):
+        for handler in ["../outside", "../../etc", "/abs/path", "cmd/../../outside"]:
+            with self.subTest(handler=handler):
+                self.osutils.popen.reset_mock()
+                self.osutils.popen.side_effect = [FakePopen(err=b"no Go files", retcode=1)]
+                self.under_test = GoModulesBuilder(self.osutils, self.binaries, handler)
+                with self.assertLogs("aws_lambda_builders.workflows.go_modules.builder", level="WARNING") as logs:
+                    with self.assertRaises(BuilderError) as raised:
+                        self.under_test.build("source_dir_path", "output_path")
+                self.assertEqual(raised.exception.args[0], "Builder Failed: no Go files")
+                # only the initial build ran; it never descended into the handler's directory
+                self.assertEqual(self.osutils.popen.call_count, 1)
+                # the user is told why the handler's directory was not tried
+                self.assertEqual(len(logs.records), 1)
+                self.assertIn(f"handler '{handler}'", logs.output[0])
+                self.assertIn("outside the source directory", logs.output[0])
+
+    @patch("aws_lambda_builders.workflows.go_modules.builder.LOG")
+    def test_does_not_build_from_handler_directory_when_handler_missing(self, log_mock):
+        self.osutils.popen.side_effect = [FakePopen(err=b"no Go files", retcode=1)]
+        self.under_test = GoModulesBuilder(self.osutils, self.binaries, None)
+        with self.assertRaises(BuilderError):
+            self.under_test.build("source_dir_path", "output_path")
+        self.assertEqual(self.osutils.popen.call_count, 1)
+        # there is no handler directory to skip, so there is nothing to warn about
+        log_mock.warning.assert_not_called()
