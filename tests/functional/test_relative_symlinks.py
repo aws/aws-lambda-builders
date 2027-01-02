@@ -82,6 +82,23 @@ class TestRelativeSourceSymlinks(TestCase):
             if not force_copy:
                 self.assertTrue(result.samefile(expected))
 
+    def test_parent_link_points_to_dotdot(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            real = root / "real"
+            alias = real / "sub" / "alias"
+            alias.parent.mkdir(parents=True)
+            alias.symlink_to("..", target_is_directory=True)
+            target = root / "target"
+            target.write_text("physical target")
+            (real / "target").write_text("wrong target")
+            (real / "dependency").symlink_to(os.path.join("..", "target"))
+            self.assertTrue((alias / "dependency").samefile(target))
+
+            destination = root / "destination"
+            copytree(str(alias), str(destination), maintain_symlinks=True)
+            self.assertTrue((destination / "dependency").samefile(target))
+
     @skipUnless(os.name == "nt", "Windows volume-root traversal")
     def test_rejects_target_that_escapes_volume_root(self):
         with TemporaryDirectory() as temp_dir:

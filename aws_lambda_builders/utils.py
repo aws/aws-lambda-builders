@@ -241,7 +241,8 @@ def _get_symlink_target(source: str, _seen: Optional[Set[str]] = None) -> str:
             if key in seen:
                 raise OSError(errno.ELOOP, "Source-parent symlink cycle", parent)
             seen.add(key)
-            parent = _get_symlink_target(parent, seen)
+            # A link to ".." can leave a trailing dot that would consume the next dirname step.
+            parent = os.path.normpath(_get_symlink_target(parent, seen))
         next_parent = os.path.dirname(parent)
         if next_parent == parent:
             raise OSError(errno.EINVAL, "Symlink target escapes its volume root", source)
