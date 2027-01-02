@@ -2,11 +2,12 @@
 Go Modules Workflow
 """
 
+from aws_lambda_builders.exceptions import WorkflowFailedError
 from aws_lambda_builders.workflow import BaseWorkflow, BuildDirectory, BuildInSourceSupport, Capability
 
 from .actions import GoModulesBuildAction
 from .builder import GoModulesBuilder
-from .utils import OSUtils
+from .utils import OSUtils, is_strictly_inside
 from .validator import GoRuntimeValidator
 
 
@@ -33,11 +34,24 @@ class GoModulesWorkflow(BaseWorkflow):
         trim_go_path = options.get("trim_go_path", False)
 
         # For provided runtimes, the binary must be named "bootstrap"
-        output_path = (
-            osutils.joinpath(artifacts_dir, handler)
-            if runtime != "provided"
-            else osutils.joinpath(artifacts_dir, "bootstrap")
-        )
+        if runtime == "provided":
+            output_path = osutils.joinpath(artifacts_dir, "bootstrap")
+        else:
+            # The handler comes from the template, so it must not be able to send the compiled
+            # executable outside the artifacts directory (e.g. "../../usr/local/bin/x" or "/usr/bin/x")
+            if not handler:
+                raise WorkflowFailedError(
+                    workflow_name=self.NAME,
+                    action_name="ValidateHandler",
+                    reason="A handler (executable name) is required to build a Go function",
+                )
+            output_path = osutils.joinpath(artifacts_dir, handler)
+            if not is_strictly_inside(artifacts_dir, output_path):
+                raise WorkflowFailedError(
+                    workflow_name=self.NAME,
+                    action_name="ValidateHandler",
+                    reason=f"Invalid handler '{handler}': must resolve to a file inside the artifacts directory.",
+                )
 
         builder = GoModulesBuilder(
             osutils,
